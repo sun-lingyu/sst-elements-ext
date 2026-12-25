@@ -752,6 +752,8 @@ MemEventStatus Incoherent::allocateLine(MemEvent * event, PrivateCacheLine* &lin
         if (owner.requester && event->stream.requester)
             ++DataStream::ledger().displacements[{event->stream.stream,owner.stream}];
         cache_array_->replace(event->getBaseAddr(), line);
+        // Charge a successful reservation in the same operation as its release.
+        DataStream::ledger().allocate(line->owner, event->stream, owner);
         if (mem_h_is_debug_event(event))
             printDebugAlloc(true, event->getBaseAddr(), "");
         return MemEventStatus::OK;
@@ -923,6 +925,7 @@ SimTime_t Incoherent::sendResponseUp(MemEvent * event, vector<uint8_t> * data, b
 void Incoherent::sendWriteback(Command cmd, PrivateCacheLine * line, bool dirty) {
     MemEvent * writeback = new MemEvent(cachename_, line->getAddr(), line->getAddr(), cmd);
     writeback->stream = line->owner;
+    if (cmd==Command::PutM && writeback->stream.requester) DataStream::ledger().issue();
     if (dirty && line->owner.requester) ++DataStream::ledger()[line->owner].writebacks;
     writeback->setSize(line_size_);
 

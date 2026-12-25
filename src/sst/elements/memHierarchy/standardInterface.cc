@@ -266,6 +266,17 @@ StandardMem::Request* StandardInterface::recvUntimedData() {
 
 /* This could be a request or a response. */
 void StandardInterface::send(StandardMem::Request* req) {
+    // Gate only new tagged requests. Downstream traffic, responses and
+    // NACK retries must continue until the previous epoch is fully drained.
+    if (auto* meta = dynamic_cast<DataStream::Metadata*>(req); meta && meta->tag.requester) {
+        auto& ledger = DataStream::ledger();
+        if (ledger.updating()) {
+            ledger.defer([this,req]() { send(req); });
+            return;
+        }
+        if (req->needsResponse()) ledger.issue();
+        else ledger.notePosted();
+    }
     // Maintenance flushes still need to reach the original cache owner.
     auto* tag = dynamic_cast<DataStream::Metadata*>(req);
     if (tag && tag->tag.requester && !tag->tag.stream &&
@@ -306,6 +317,8 @@ void StandardInterface::handleTLBResponse(uintptr_t request_id, Addr physical_ad
     tlb_converter_->translated_address_ = physical_address; // Ugly but can't easily pass the address via convert()
 
     if( physical_address == std::numeric_limits<uint64_t>::max() ) { // Error condition, no translation
+        if (auto* meta = dynamic_cast<DataStream::Metadata*>(req); meta && meta->tag.requester)
+            DataStream::ledger().complete();
         auto resp = req->makeResponse();
         resp->setFail();
         (*recv_handler_)(resp); // Return fail indicator to CPU
@@ -375,6 +388,7 @@ void StandardInterface::receive(SST::Event* ev) {
             return;
         }
         if (auto* meta = dynamic_cast<DataStream::Metadata*>(origReq)) {
+            if (meta->tag.requester) DataStream::ledger().complete();
             if (me->stream.key() != meta->tag.key())
                 throw std::logic_error("Request and response stream tags differ");
         }
