@@ -28,7 +28,7 @@ int main() {
     const StreamTag first{65535,65535}, second{1,65535};
     assert(first.key()==UINT32_MAX);
     Ledger l;
-    l.configure(c,WriteAllocateMode::FetchOnWrite,16,65536);
+    l.configure(c,WriteAllocateMode::FetchOnWrite);
     StreamTag a,b;
     l.allocate(a,first);
     l.allocate(a,second);
@@ -50,40 +50,15 @@ int main() {
     Ledger group;
     try { group.writeMode(); throw std::runtime_error("Unconfigured SLC mode accepted"); }
     catch (const std::logic_error&) {}
-    group.configure(shared,WriteAllocateMode::FetchOnWrite,16,65536);
+    group.configure(shared,WriteAllocateMode::FetchOnWrite);
     group.allocate(a,{1,1});
-    group.configure(shared,WriteAllocateMode::FetchOnWrite,16,65536);
+    group.configure(shared,WriteAllocateMode::FetchOnWrite);
     assert(!group.full(9) && group.full(8));
     group.allocate(b,{2,2});
     assert(group.full(9) && group.occupied.at(1)==1 && group.occupied.at(2)==1);
     group.release(b,false);
     assert(!group.full(9));
     group.release(a,true);
-    // Stage atomically, preserve ownership and allow only neutral recycling.
-    group.allocate(a,{1,1});
-    group.allocate(b,{2,2});
-    for (auto patch : {"stream 1 partition=8", "partition 9 quota=65537", "partition 9 ways=0x10000",
-                       "stream 0 read=never","stream 1 write=always","stream 1 priority=256","stream 7 read=never",
-                       "cpu_default 1","write_allocate_mode write_validate","partition 9 quota=1 quota=2"}) {
-        try { group.beginUpdate(std::string("stream 2 priority=10\n")+patch); assert(false); }
-        catch (const std::invalid_argument&) {}
-        assert(!group.updating() && group.config().policy(2).priority==255);
-    }
-    group.issue();
-    group.beginUpdate("partition 9 quota=1 ways=0x2\nstream 2 priority=1 read=always");
-    assert(!group.pollUpdate() && group.epoch()==0);
-    group.complete();
-    assert(group.pollUpdate() && group.full(9) && group.epoch()==1);
-    auto old = a;
-    group.release(a,true);
-    group.allocate(a,{1,2},old);
-    assert(group.occupied.at(2)==2 && group.config().policy(2).priority==1);
-    group.beginUpdate("partition 9 quota=0");
-    assert(group.pollUpdate());
-    group.release(a,true);
-    try { group.allocate(a,{1,1},old); assert(false); } catch (const std::logic_error&) {}
-    group.release(b,false);
-    assert(group.full(9));
     reject(v3+"partition 0 ways=all quota=max");
     reject(v3+"partition 65536 ways=1 quota=max");
     reject(v3+"partition 1 ways=all quota=65537");
@@ -122,7 +97,7 @@ int main() {
     assert(!lim.admitWrite(false,false) && lim.admitWrite(true,false) && lim.admitWrite(true,true));
     assert(group.writeMode()==WriteAllocateMode::FetchOnWrite);
     bool rejected=false;
-    try { group.configure(shared,writeAllocateMode("write_validate"),16,65536); }
+    try { group.configure(shared,writeAllocateMode("write_validate")); }
     catch (const std::invalid_argument&) { rejected=true; }
     assert(rejected && group.writeMode()==WriteAllocateMode::FetchOnWrite);
     rejected=false;

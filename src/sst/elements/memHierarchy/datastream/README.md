@@ -141,65 +141,6 @@ fill modes are invalid as stream fields or write values.
   at least one follower, `drrip_psel_bits=10` (1..31) and
   `replacement_seed=1`. DRRIP needs at least three sets per slice.
 
-## Live updates
-
-One SST worker owns one logical SLC. All slices consult one active policy
-table. The update API requires tagged, non-posted StandardMem requests
-on the same worker. It is available through the endpoint's existing port.
-
-```cpp
-auto& slc = dynamic_cast<DataStream::Port&>(*memory).streams();
-slc.beginUpdate("partition 10 ways=0x3 quota=24\n"
-                "stream 4 read=full_line_only write=dirty_only priority=192");
-```
-
-Call `slc.pollUpdate()` once per subsequent clock callback until it returns
-true. Never spin inside an event handler. Use one control source at a time.
-`slc.updating()` reports an outstanding batch and `slc.epoch()` counts
-committed batches. `slc.config()` is the current snapshot. Look up policies
-again after a commit. See the [two-slice test](../tests/exclusive/updates.cc).
-
-* Each batch can contain one record per affected stream or partition.
-  Omitted fields retain their values. Grammar and numeric limits follow
-  the initial configuration. Invalid input raises an exception before
-  closing the gate. No record from an invalid batch takes effect.
-* Only existing positive IDs may be changed. The stream's partition,
-  mappings, bypass, geometry and `write_allocate_mode` are fixed.
-* New tagged submissions queue at StandardInterface in submission order.
-  Existing requests, NACK retries, MSHRs, outgoing queues, partial drains
-  and dirty writebacks continue to completion. The next successful poll
-  switches all policies and quotas together and resumes queued requests.
-* No update flushes or invalidates a line. Owners, dirty bytes, byte
-  validity, occupancy and replacement history survive. Admissions affect
-  future misses. Replacement looks up the owner's current priority.
-  Excluded ways still hit. Above a reduced quota only same-partition
-  recycling is allowed, subject to ways and priority. Other partitions
-  may displace those lines. A zero quota disables even recycling.
-
-For a timed experiment instantiate one optional SST component.
-
-```python
-updates = sst.Component("slc_updates", "memHierarchy.streamUpdates")
-updates.addParam("schedule", '''at_ns 5000
-partition 10 quota=0
-stream 4 read=never
-at_ns 20000
-partition 10 quota=24 ways=0x3
-stream 4 read=always priority=128
-''')
-```
-
-Positive integer `at_ns` times must increase. The driver checks the
-schedule at setup, polls at 1 ns intervals and serializes overlapping
-deadlines. Each `SLC_UPDATE` line records the requested and actual
-application times. The driver does not extend a workload for future
-deadlines. The simulation must finish draining a started batch.
-
-For applied updates `partition-updates.csv` records the incoming quota
-(in lines) and actual occupancy and lifetime peak at each boundary.
-The initial limit is in the hardware and stream files. Historical peaks
-can exceed the current quota. Per-stream request counters are cumulative.
-
 ## Accounting and tests
 
 Use one logical SLC and one SST worker per process. Cross-rank aggregation

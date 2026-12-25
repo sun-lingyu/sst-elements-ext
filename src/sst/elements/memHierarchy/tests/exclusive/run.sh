@@ -3,11 +3,9 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d)
 cfg=${SST_ROOT:?Set SST_ROOT to the SST installation prefix}/bin/sst-config
-g++ $("$cfg" --ELEMENT_CXXFLAGS) -std=c++17 -O2 -fPIC -shared "$here/probe.cc" "$here/write_probe.cc" "$here/updates.cc" \
+g++ $("$cfg" --ELEMENT_CXXFLAGS) -std=c++17 -O2 -fPIC -shared "$here/probe.cc" "$here/write_probe.cc" \
     $("$cfg" --ELEMENT_LDFLAGS) -o "$out/libvictimtest.so"
 export SST_LIB_PATH="$out:$SST_ROOT/lib/sst-elements-library${SST_LIB_PATH:+:$SST_LIB_PATH}"
-timeout 45 "$SST_ROOT/bin/sst" "$here/updates.py" | tee "$out/updates.log"
-grep -q 'PASS two-slice live policy' "$out/updates.log"
 if env -u TEST_ALLOCATE timeout 45 "$SST_ROOT/bin/sst" "$here/probe.py" >"$out/missing.log" 2>&1; then
     echo "An SLC without write_allocate_mode was accepted" >&2
     exit 1

@@ -469,7 +469,6 @@ void MemController::handleEvent(SST::Event* event) {
                 if ( ev->getPayloadSize() != 0 ) {
                     put = new MemEvent(getName(), ev->getBaseAddr(), ev->getBaseAddr(), Command::PutM, ev->getPayload());
                     put->stream = ev->flushOwner;
-                    if (put->stream.requester) DataStream::ledger().issue();
                     if (put->stream.requester) DataStream::ledger()[put->stream].write_bytes += put->getSize();
                     put->setFlag(MemEvent::F_NORESPONSE);
                     outstandingEvents_.insert(std::make_pair(put->getID(), put));
@@ -590,8 +589,6 @@ void MemController::handleMemResponse( Event::id_type id, uint32_t flags ) {
     /* Write data. Here instead of receive to try to match backing access order to backend execute order */
     if (backing_ && (ev->getCmd() == Command::PutM || (ev->getCmd() == Command::Write)))
         writeData(ev);
-    if (ev->getCmd() == Command::PutM && ev->stream.requester)
-        DataStream::ledger().complete();
     if (ev->getCmd() == Command::PutM && ExclusiveCPU::domain().backing)
         ExclusiveCPU::domain().writebacks.erase(ev->getBaseAddr());
 

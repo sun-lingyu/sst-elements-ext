@@ -619,7 +619,6 @@ void CoherenceController::declineVictim(MemEvent* event) {
         ++d.refusedDirty;
         ++d.spills;
         ++DataStream::ledger()[put->stream].writebacks;
-        if (put->stream.requester) DataStream::ledger().issue();
         d.observe(addr,ExclusiveCPU::Action::Writeback);
         forwardByAddress(put, timestamp_ + access_latency_);
     } else ++d.refusedClean;

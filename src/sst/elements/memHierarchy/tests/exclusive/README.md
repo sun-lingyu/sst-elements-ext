@@ -58,11 +58,3 @@ one-line quotas, disjoint dirty spans, flush with and without invalidation,
 and a write and second read queued behind a fill. The Exclusive cases
 check dirty promotion and refused writebacks. See the
 [policy reference](../../datastream/README.md) for the admission matrix.
-
-## Live update probe
-
-`run.sh` also runs `updates.py`. Two slices share one ledger. During eight
-batches the driver tests queued requests, a pending MSHR fill and partial
-writeback, changes to priority and admission, shrinking and expanding ways
-and quotas, zero quota, neutral recycling, natural eviction and rejected
-rebinding. It checks exact payloads and downstream traffic across updates.

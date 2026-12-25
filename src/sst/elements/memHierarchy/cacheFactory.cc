@@ -18,7 +18,6 @@
 #include <sst/core/timeLord.h>
 
 #include "hash.h"
-#include "datastream/stream.h"
 #include "cacheController.h"
 #include "util.h"
 #include "cacheListener.h"
@@ -240,12 +239,6 @@ void Cache::createCoherenceManager(Params &params) {
 
     coherenceMgr_->setLinks(linkUp_, linkDown_);
     coherenceMgr_->setMSHR(mshr_);
-    if (params.contains("write_allocate_mode")) {
-        DataStream::ledger().watchSlice([this] {
-            return mshr_->getSize()==0 && retryBuffer_.empty() && eventBuffer_.empty() &&
-                   prefetchBuffer_.empty() && coherenceMgr_->checkIdle();
-        });
-    }
     coherenceMgr_->setCacheListener(listeners_, dropPrefetchLevel, maxOutstandingPrefetch);
     coherenceMgr_->setDebug(debug_addr_filter_);
     coherenceMgr_->setSliceAware(region_.interleaveSize, region_.interleaveStep);
@@ -896,63 +889,3 @@ void Cache::registerStatistics() {
     statMSHROccupancy               = registerStatistic<uint64_t>("MSHR_occupancy");
     statBankConflicts               = registerStatistic<uint64_t>("Bank_conflicts");
 }
-
-// Optional timed driver for the same asynchronous interface used by device
-// components. Only this driver needs a clock, and only while work remains.
-namespace SST { namespace MemHierarchy {
-class StreamUpdates : public SST::Component {
-    struct Batch { uint64_t ns; std::string records; };
-    std::vector<Batch> batches;
-    size_t index = 0;
-    bool draining = false;
-    bool tick(Cycle_t now) {
-        if (now < batches[index].ns) return false;
-        auto& ledger = DataStream::ledger();
-        if (!draining) {
-            ledger.beginUpdate(batches[index].records);
-            draining = true;
-        }
-        if (!ledger.pollUpdate()) return false;
-        std::cout << "SLC_UPDATE epoch=" << ledger.epoch() << " requested_ns=" << batches[index].ns
-                  << " applied_ns=" << now << std::endl;
-        draining = false;
-        return ++index == batches.size();
-    }
-public:
-    SST_ELI_REGISTER_COMPONENT(StreamUpdates,"memHierarchy","streamUpdates",SST_ELI_ELEMENT_VERSION(1,0,0),
-                               "Timed SLC policy updates",COMPONENT_CATEGORY_MEMORY)
-    SST_ELI_DOCUMENT_PARAMS({"schedule","Increasing at_ns boundaries and stream/partition updates"})
-    StreamUpdates(ComponentId_t id, Params& params) : SST::Component(id) {
-        std::istringstream in(params.find<std::string>("schedule"));
-        std::string line;
-        while (std::getline(in,line)) {
-            std::istringstream fields(line.substr(0,line.find('#')));
-            std::string key, extra;
-            if (!(fields>>key)) continue;
-            if (key=="at_ns") {
-                uint64_t ns;
-                fields >> std::ws;
-                if (!std::isdigit(fields.peek()) || !(fields>>ns) || !ns || (fields>>extra) ||
-                    (!batches.empty() && ns<=batches.back().ns))
-                    throw std::invalid_argument("Expected increasing positive at_ns times");
-                batches.push_back({ns,{}});
-            } else {
-                if (batches.empty()) throw std::invalid_argument("Expected at_ns before SLC update");
-                batches.back().records += line+"\n";
-            }
-        }
-        if (batches.empty()) throw std::invalid_argument("Empty SLC update schedule");
-        registerClock("1GHz",new Clock::Handler<StreamUpdates,&StreamUpdates::tick>(this));
-    }
-    void setup() override {
-        const auto& ledger = DataStream::ledger();
-        for (const auto& batch : batches) {
-            // Validate the complete schedule before issuing its first update.
-            ledger.checkUpdate(batch.records);
-        }
-    }
-    void finish() override {
-        if (draining) throw std::runtime_error("Simulation ended during an SLC update");
-    }
-};
-}}

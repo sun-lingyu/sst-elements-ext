@@ -2,7 +2,6 @@
 #pragma once
 #include <cstdint>
 #include <fstream>
-#include <functional>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -85,7 +84,7 @@ public:
     }
 };
 
-// One policy per global stream ID. Requester IDs only select mappings.
+// One immutable policy per global stream ID. Requester IDs only select mappings.
 class Config {
     static uint64_t number(const std::string& token, uint64_t limit) {
         if (token.empty() || token.front() < '0' || token.front() > '9')
@@ -152,49 +151,6 @@ public:
     DataStreamId mapped(const std::string& role) const {
         auto it = mapping.find(role);
         return it == mapping.end() ? 0 : it->second;
-    }
-    // Patch a private copy. Omitted fields retain their previous values.
-    // Only the original configuration may create IDs or change mappings.
-    Config updated(const std::string& batch) const {
-        Config next = *this;
-        std::istringstream input(batch);
-        std::string line;
-        std::set<std::pair<std::string,uint16_t>> changed;
-        while (std::getline(input,line)) {
-            std::istringstream fields(line.substr(0,line.find('#')));
-            std::string kind, token;
-            if (!(fields >> kind)) continue;
-            if ((kind!="stream" && kind!="partition") || !(fields >> token))
-                throw std::invalid_argument("Expected stream or partition update: "+line);
-            const auto id = uint16_t(number(token,UINT16_MAX));
-            if (!id || !changed.emplace(kind,id).second)
-                throw std::invalid_argument("Reserved or duplicate update ID: "+line);
-            if (kind=="stream") policy(id);
-            else partition(id);
-            std::set<std::string> seen;
-            while (fields >> token) {
-                const auto pos = token.find('=');
-                const auto key = token.substr(0,pos);
-                if (pos==std::string::npos || !seen.insert(key).second)
-                    throw std::invalid_argument("Invalid or duplicate update field: "+token);
-                const auto value = token.substr(pos+1);
-                if (kind=="stream") {
-                    auto& p = next.policies.at(id);
-                    if (key=="priority") p.priority = uint8_t(number(value,255));
-                    else if (key=="read") p.read = readPolicy(value);
-                    else if (key=="write") p.write = writePolicy(value);
-                    else throw std::invalid_argument("Immutable or unknown stream field: "+key);
-                } else {
-                    auto& p = next.partitions.at(id);
-                    if (key=="ways") p.ways = bitmap(value);
-                    else if (key=="quota") p.quota = value=="max" ? UINT64_MAX : number(value,UINT64_MAX-1);
-                    else throw std::invalid_argument("Unknown partition field: "+key);
-                }
-            }
-            if (seen.empty()) throw std::invalid_argument("Empty policy record: "+line);
-        }
-        if (changed.empty()) throw std::invalid_argument("Empty SLC update");
-        return next;
     }
     explicit Config(const std::string& text = {}) : custom(!text.empty()) {
         if (!custom) {
@@ -289,21 +245,11 @@ struct Counters {
 class Ledger {
     std::optional<WriteAllocateMode> mode;
     std::map<uint32_t, Counters> entries;
-    Config current;
-    std::optional<Config> pending;
-    uint64_t ways = 0, capacity = 0, outstanding = 0, generation = 0;
-    bool posted = false;
-    std::vector<std::function<bool()>> idle;
-    std::vector<std::function<void()>> held;
+    std::map<DataStreamId, PartitionId> membership;
     struct Usage {
+        uint64_t quota;
         uint64_t resident = 0, peak = 0;
     };
-    struct Snapshot {
-        uint64_t epoch;
-        PartitionId id;
-        uint64_t quota, resident, peak;
-    };
-    std::vector<Snapshot> history;
     std::map<PartitionId, Usage> partitions;
 public:
     // One logical SLC per worker. All slices charge a way immediately on
@@ -315,89 +261,30 @@ public:
         if (!mode) throw std::logic_error("Missing required SLC write_allocate_mode");
         return *mode;
     }
-    void configure(const Config& config, WriteAllocateMode requested, uint64_t width, uint64_t lines) {
-        config.validate(width,lines);
-        if (mode) {
-            if (*mode != requested)
-                throw std::invalid_argument("Inconsistent write_allocate_mode across SLC slices");
-            if (ways!=width || capacity!=lines || current.partitions.size()!=config.partitions.size() ||
-                current.policies.size()!=config.policies.size())
-                throw std::invalid_argument("Inconsistent SLC geometry or IDs across slices");
-            for (const auto& item : config.partitions) {
-                const auto& p = current.partition(item.first);
-                if (p.quota!=item.second.quota || p.ways!=item.second.ways)
-                    throw std::invalid_argument("Inconsistent partition policy across slices");
-            }
-            for (const auto& item : config.policies) {
-                const auto& p = current.policy(item.first);
-                const auto& q = item.second;
-                if (p.partition!=q.partition || p.priority!=q.priority || p.read!=q.read || p.write!=q.write)
-                    throw std::invalid_argument("Inconsistent stream policy across slices");
-            }
-            return;
-        }
-        current = config;
+    void configure(const Config& config, WriteAllocateMode requested) {
+        if (mode && *mode != requested)
+            throw std::invalid_argument("Inconsistent write_allocate_mode across SLC slices");
         mode = requested;
-        ways = width;
-        capacity = lines;
-        for (const auto& item : config.partitions) partitions.emplace(item.first,Usage{});
-    }
-    const Config& config() const { return current; }
-    uint64_t epoch() const { return generation; }
-    void watchSlice(std::function<bool()> check) { idle.push_back(std::move(check)); }
-    void issue() { ++outstanding; }
-    void complete() {
-        if (!outstanding) throw std::logic_error("Unbalanced SLC transaction");
-        --outstanding;
-    }
-    void notePosted() { posted = true; }
-    bool updating() const { return pending.has_value(); }
-    void defer(std::function<void()> send) { held.push_back(std::move(send)); }
-    Config checkUpdate(const std::string& batch) const {
-        if (!mode || pending || posted)
-            throw std::logic_error("SLC update requires a configured, non-posted, idle control port");
-        auto next = current.updated(batch);
-        next.validate(ways,capacity);
-        return next;
-    }
-    void beginUpdate(const std::string& batch) {
-        pending.emplace(checkUpdate(batch));
-    }
-    // Call from the simulation worker, never wait inside an event handler.
-    bool pollUpdate() {
-        if (!pending) throw std::logic_error("No SLC policy update in progress");
-        if (outstanding) return false;
-        for (const auto& check : idle) if (!check()) return false;
-        history.reserve(history.size()+partitions.size());
-        for (const auto& item : partitions) {
-            const auto quota = pending->partition(item.first).quota;
-            history.push_back({generation+1,item.first,std::min(capacity,quota),
-                               item.second.resident,item.second.peak});
+        for (const auto& entry : config.partitions) {
+            auto result = partitions.emplace(entry.first, Usage{entry.second.quota});
+            if (result.first->second.quota != entry.second.quota)
+                throw std::invalid_argument("Inconsistent partition quota across slices");
         }
-        current.policies.swap(pending->policies);
-        current.partitions.swap(pending->partitions);
-        pending.reset();
-        ++generation;
-        // The gate opens only after every lookup and quota uses the new snapshot.
-        std::vector<std::function<void()>> resume;
-        resume.swap(held);
-        for (auto& send : resume) send();
-        return true;
+        for (const auto& entry : config.policies) {
+            auto result = membership.emplace(entry.first, entry.second.partition);
+            if (result.first->second != entry.second.partition)
+                throw std::invalid_argument("Inconsistent stream partition across slices");
+        }
     }
     bool full(PartitionId id) const {
-        return partitions.at(id).resident >= current.partition(id).quota;
+        const auto& part = partitions.at(id);
+        return part.resident >= part.quota;
     }
-    void allocate(StreamTag& owner, StreamTag tag, StreamTag replaced = {}) {
+    void allocate(StreamTag& owner, StreamTag tag) {
         if (owner.requester || !tag.requester) return;
         if (!tag.stream) throw std::logic_error("Bypass cannot own a line");
-        const auto pid = current.policy(tag.stream).partition;
-        auto& part = partitions.at(pid);
-        const auto quota = current.partition(pid).quota;
-        // The immediately preceding release may have left us above a reduced
-        // quota. Only replacement of that same partition may restore its slot.
-        if (!quota || (part.resident>=quota &&
-            (!replaced.requester || current.policy(replaced.stream).partition!=pid)))
-            throw std::logic_error("Partition quota exceeded");
+        auto& part = partitions.at(membership.at(tag.stream));
+        if (part.resident >= part.quota) throw std::logic_error("Partition quota exceeded");
         ++part.resident;
         part.peak = std::max(part.peak, part.resident);
         owner = tag;
@@ -415,7 +302,7 @@ public:
         --s.resident;
         if (!occupied.at(owner.stream)) throw std::logic_error("Unbalanced SLC quota");
         --occupied.at(owner.stream);
-        auto& part = partitions.at(current.policy(owner.stream).partition);
+        auto& part = partitions.at(membership.at(owner.stream));
         if (!part.resident) throw std::logic_error("Unbalanced partition occupancy");
         --part.resident;
         if (eviction) ++s.evictions;
@@ -447,13 +334,6 @@ public:
         usage << "stream,resident_lines,peak_resident_lines\n";
         for (const auto& row : peak)
             usage << row.first << ',' << occupied.at(row.first) << ',' << row.second << '\n';
-        if (!history.empty()) {
-            std::ofstream updates(dir+"partition-updates.csv");
-            updates.exceptions(std::ios::failbit | std::ios::badbit);
-            updates << "epoch,partition,quota,resident_lines,peak_resident_lines\n";
-            for (const auto& row : history)
-                updates << row.epoch << ',' << row.id << ',' << row.quota << ',' << row.resident << ',' << row.peak << '\n';
-        }
         std::ofstream parts(dir+"partition-occupancy.csv");
         parts.exceptions(std::ios::failbit | std::ios::badbit);
         parts << "partition,resident_lines,peak_resident_lines\n";

@@ -239,7 +239,6 @@ void IncoherentL1::drainPartial(L1CacheLine* line, bool flushing) {
         span.assign(data+start, data+i);
         auto* write = new MemEvent(cachename_,base+start,base+start,Command::Write,span);
         write->stream = line->owner;
-        DataStream::ledger().issue();
         write->setRqstr(cachename_);
         forwardByAddress(write,when);
     }
@@ -847,7 +846,6 @@ bool IncoherentL1::handleWriteResp(MemEvent* event, bool in_mshr) {
         // A functional store may have edited the pending span after issue.
         if (functional_cpu_ && !split_)
             ExclusiveCPU::domain().backing(event->getAddr(), span->second.data(), span->second.size(), true);
-        DataStream::ledger().complete();
         pending.spans.erase(span);
         if (pending.spans.empty()) {
             if (pending.flushing) {
@@ -1122,8 +1120,6 @@ L1CacheLine* IncoherentL1::allocateLine(MemEvent * event, L1CacheLine * line, bo
         if (owner.requester && event->stream.requester)
             ++DataStream::ledger().displacements[{event->stream.stream,owner.stream}];
         cache_array_->replace(event->getBaseAddr(), line);
-        // Charge a successful reservation in the same operation as its release.
-        DataStream::ledger().allocate(line->owner, event->stream, owner);
         return line;
     } else {
         if (mem_h_is_debug_event(event) || mem_h_is_debug_addr(line->getAddr())) {
@@ -1378,7 +1374,6 @@ void IncoherentL1::forwardFlush(MemEvent * event, L1CacheLine * line, bool evict
 void IncoherentL1::sendWriteback(Command cmd, L1CacheLine* line, bool dirty) {
     MemEvent* writeback = new MemEvent(cachename_, line->getAddr(), line->getAddr(), cmd, getCurrentSimTimeNano());
     writeback->stream = line->owner;
-    if (cmd==Command::PutM && writeback->stream.requester) DataStream::ledger().issue();
     if (dirty && line->owner.requester) ++DataStream::ledger()[line->owner].writebacks;
     writeback->setSize(line_size_);
 

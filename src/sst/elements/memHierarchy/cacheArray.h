@@ -51,6 +51,7 @@ class CacheArray {
         unsigned int    banks_;
         vector<T*>      lines_; // The actual cache
         State* setStates;
+        DataStream::Config streams_;
         bool stream_cache_ = false;
         std::map<unsigned int, std::vector<ReplacementInfo*> > rInfo;   // Lookup a vector of replacementInfo by set ID
     public:
@@ -90,16 +91,16 @@ class CacheArray {
                 return;
             }
             stream_cache_ = true;
-            DataStream::Config config(params.find<std::string>("stream_config", ""));
-            DataStream::ledger().configure(config, DataStream::writeAllocateMode(
-                params.find<std::string>("write_allocate_mode")), associativity_,
-                uint64_t(num_lines_)*params.find<uint64_t>("num_cache_slices",1));
+            streams_ = DataStream::Config(params.find<std::string>("stream_config", ""));
+            streams_.validate(associativity_, uint64_t(num_lines_) * params.find<uint64_t>("num_cache_slices",1));
+            DataStream::ledger().configure(streams_, DataStream::writeAllocateMode(
+                params.find<std::string>("write_allocate_mode")));
         }
 
         void validateStream(DataStream::StreamTag tag) const {
             if (!tag.requester || !tag.stream) return;
             if (!stream_cache_) throw std::invalid_argument("Missing required SLC write_allocate_mode");
-            DataStream::ledger().config().policy(tag.stream);
+            streams_.policy(tag.stream);
         }
 
         // Null means policy denial. Return a transient line only when it is
@@ -109,18 +110,14 @@ class CacheArray {
                   bool fullRequest, bool cleanWriteback = false) {
             if (!tag.requester) return findReplacementCandidate(addr);
             auto& ledger = DataStream::ledger();
-            const auto& p = DataStream::ledger().config().policy(tag.stream);
+            const auto& p = streams_.policy(tag.stream);
             if (cmd == Command::GetS || cmd == Command::GetSX) {
                 if (!p.admitRead(fullRequest)) return nullptr;
             } else if (!p.admitWrite(fullRequest, cleanWriteback || cmd == Command::PutE)) {
                 return nullptr;
             }
 
-            const auto& partition = ledger.config().partition(p.partition);
-            if (!partition.quota) {
-                ++ledger[tag].quotaDenied;
-                return nullptr;
-            }
+            const auto& partition = streams_.partition(p.partition);
             const bool full = ledger.full(p.partition);
             const auto set = hash_->hash(0, toLineAddr(addr)) % num_sets_;
             bool maskOK=false, quotaOK=false;
@@ -131,7 +128,7 @@ class CacheArray {
                 if (!partition.permits(index % associativity_)) continue;
                 maskOK=true;
                 auto* line=lines_[index];
-                const auto* owner = line->owner.requester ? &DataStream::ledger().config().policy(line->owner.stream) : nullptr;
+                const auto* owner = line->owner.requester ? &streams_.policy(line->owner.stream) : nullptr;
                 // A full partition may recycle a line of any member, subject to priority.
                 if (full && (!owner || owner->partition != p.partition)) continue;
                 quotaOK=true;
