@@ -17,6 +17,7 @@
 namespace DataStream {
 using RequesterId = uint16_t;
 using DataStreamId = uint16_t;
+using PartitionId = uint16_t;
 
 // Requester zero denotes untagged upstream traffic. Tagged stream zero always bypasses the SLC.
 struct StreamTag {
@@ -24,17 +25,21 @@ struct StreamTag {
     DataStreamId stream = 0;
     uint32_t key() const { return (uint32_t(requester) << 16) | stream; }
 };
-struct StreamPolicy {
-    // Empty mask means all ways. Explicit masks are little-endian vectors of bits.
+struct Partition {
+    // Empty means all ways. Bit zero selects way zero.
     std::vector<bool> ways;
     uint64_t quota;
-    uint8_t priority;
-    bool read, write;
-    enum Victim { Always, DirtyOnly, Never } victim = Always;
 
     bool permits(size_t way) const {
         return ways.empty() || (way < ways.size() && ways[way]);
     }
+};
+
+struct StreamPolicy {
+    PartitionId partition;
+    uint8_t priority;
+    bool read, write;
+    enum Victim { Always, DirtyOnly, Never } victim = Always;
 };
 
 class RegionTable {
@@ -89,6 +94,7 @@ class Config {
         return bits;
     }
 public:
+    std::map<PartitionId, Partition> partitions;
     std::map<DataStreamId, StreamPolicy> policies;
     std::map<RequesterId, RegionTable> regions;
     std::map<std::string, DataStreamId> mapping;
@@ -100,11 +106,17 @@ public:
             throw std::invalid_argument("Missing policy for stream " + std::to_string(id));
         return it->second;
     }
+    const Partition& partition(PartitionId id) const {
+        auto it = partitions.find(id);
+        if (it == partitions.end())
+            throw std::invalid_argument("Undefined partition " + std::to_string(id));
+        return it->second;
+    }
     void validate(uint64_t ways, uint64_t lines) const {
-        for (const auto& entry : policies) {
+        for (const auto& entry : partitions) {
             const auto& p = entry.second;
             if (p.ways.size() > ways || (p.quota != UINT64_MAX && p.quota > lines))
-                throw std::invalid_argument("Mask or quota exceeds SLC geometry for stream " + std::to_string(entry.first));
+                throw std::invalid_argument("Mask or quota exceeds SLC geometry for partition " + std::to_string(entry.first));
         }
     }
     DataStreamId mapped(const std::string& role) const {
@@ -114,43 +126,65 @@ public:
     explicit Config(const std::string& text = {}) : custom(!text.empty()) {
         if (!custom) {
             // Explicit policies for the built-in CPU and MobileNet presets only.
-            for (DataStreamId id : {1,3,4,5,6})
-                policies.emplace(id, StreamPolicy{{}, UINT64_MAX, 128, true, true});
+            for (DataStreamId id : {1,3,4,5,6}) {
+                partitions.emplace(id, Partition{{}, UINT64_MAX});
+                policies.emplace(id, StreamPolicy{id, 128, true, true});
+            }
             mapping["cpu_default"] = 1;
             return;
         }
         std::istringstream input(text);
         std::string line;
-        bool version = false;
+        unsigned version = 0;
         std::set<DataStreamId> used;
         while (std::getline(input,line)) {
             std::istringstream fields(line.substr(0,line.find('#')));
             std::vector<std::string> f{std::istream_iterator<std::string>(fields), {}};
             if (f.empty()) continue;
-            if (!version && f.size()==2 && f[0]=="version" && f[1]=="2") {
-                version = true;
+            if (!version) {
+                if (f.size()!=2 || f[0]!="version" || (f[1]!="2" && f[1]!="3"))
+                    throw std::invalid_argument("Expected stream configuration version 2 or 3");
+                version = f[1]=="2" ? 2 : 3;
                 continue;
             }
-            if (!version) throw std::invalid_argument("Expected version 2 stream configuration");
-            if (f[0]=="stream" && (f.size()==7 || f.size()==8)) {
-                auto id = number(f[1], UINT16_MAX);
+            if (f[0]=="stream" || (version==3 && f[0]=="partition")) {
+                if (f.size()<2) throw std::invalid_argument("Missing " + f[0] + " ID");
+                const auto id = static_cast<uint16_t>(number(f[1], UINT16_MAX));
+                if (!id) throw std::invalid_argument("Reserved " + f[0] + " ID zero");
                 std::map<std::string,std::string> args;
                 for (size_t i=2; i<f.size(); ++i) {
                     auto pos = f[i].find('=');
                     if (pos==std::string::npos || !args.emplace(f[i].substr(0,pos),f[i].substr(pos+1)).second)
-                        throw std::invalid_argument("Invalid or duplicate stream field");
+                        throw std::invalid_argument("Invalid or duplicate field: " + f[i]);
                 }
-                for (auto key : {"ways","quota","priority","read","write"})
-                    if (!args.count(key)) throw std::invalid_argument(std::string("Missing ") + key);
-                StreamPolicy p{bitmap(args["ways"]),
-                    args["quota"]=="max" ? UINT64_MAX : number(args["quota"], UINT64_MAX-1),
-                    uint8_t(number(args["priority"],255)),allocate(args["read"]),allocate(args["write"])};
-                if (args.size()==6) {
-                    if (args["victim"]=="dirty_only") p.victim=StreamPolicy::DirtyOnly;
-                    else if (args["victim"]=="never") p.victim=StreamPolicy::Never;
-                    else if (args["victim"]!="always") throw std::invalid_argument("Unknown stream option or victim policy");
+                auto take = [&](const std::string& name) {
+                    auto it = args.find(name);
+                    if (it==args.end()) throw std::invalid_argument("Missing " + name + " in " + line);
+                    auto value = it->second;
+                    args.erase(it);
+                    return value;
+                };
+                // In version 2 each stream implicitly owns a private partition.
+                if (f[0]=="partition" || version==2) {
+                    const auto quota = take("quota");
+                    Partition part{bitmap(take("ways")), quota=="max" ? UINT64_MAX : number(quota,UINT64_MAX-1)};
+                    if (!partitions.emplace(id,std::move(part)).second)
+                        throw std::invalid_argument("Duplicate partition " + f[1]);
                 }
-                if (!id || !policies.emplace(id,p).second) throw std::invalid_argument("Stream zero or duplicate policy");
+                if (f[0]=="stream") {
+                    const auto pid = version==2 ? id : PartitionId(number(take("partition"),UINT16_MAX));
+                    StreamPolicy p{pid, uint8_t(number(take("priority"),255)),
+                                   allocate(take("read")), allocate(take("write"))};
+                    if (args.count("victim")) {
+                        const auto value = take("victim");
+                        if (value=="dirty_only") p.victim=StreamPolicy::DirtyOnly;
+                        else if (value=="never") p.victim=StreamPolicy::Never;
+                        else if (value!="always") throw std::invalid_argument("Unknown victim policy");
+                    }
+                    if (!policies.emplace(id,p).second)
+                        throw std::invalid_argument("Duplicate stream " + f[1]);
+                }
+                if (!args.empty()) throw std::invalid_argument("Unexpected " + args.begin()->first + " in " + line);
             } else if (f[0]=="range" && f.size()==5) {
                 auto id=number(f[4],UINT16_MAX);
                 auto req=number(f[1],UINT16_MAX);
@@ -166,7 +200,8 @@ public:
                 used.insert(id);
             } else throw std::invalid_argument("Invalid stream record: " + line);
         }
-        if (!version) throw std::invalid_argument("Missing version 2");
+        if (!version) throw std::invalid_argument("Missing stream configuration version");
+        for (const auto& item : policies) partition(item.second.partition);
         for (auto id : used) if (id) policy(id);
     }
 };
@@ -185,15 +220,41 @@ struct Counters {
 
 class Ledger {
     std::map<uint32_t, Counters> entries;
+    std::map<DataStreamId, PartitionId> membership;
+    struct Usage {
+        uint64_t quota;
+        uint64_t resident = 0, peak = 0;
+    };
+    std::map<PartitionId, Usage> partitions;
 public:
     // One logical SLC per worker. All slices charge a way immediately on
     // reservation (including outstanding fills), then release exactly once.
     std::map<DataStreamId,uint64_t> occupied, peak;
     std::map<std::pair<DataStreamId,DataStreamId>,uint64_t> displacements;
     Counters& operator[](StreamTag tag) { return entries[tag.key()]; }
+    void configure(const Config& config) {
+        for (const auto& entry : config.partitions) {
+            auto result = partitions.emplace(entry.first, Usage{entry.second.quota});
+            if (result.first->second.quota != entry.second.quota)
+                throw std::invalid_argument("Inconsistent partition quota across slices");
+        }
+        for (const auto& entry : config.policies) {
+            auto result = membership.emplace(entry.first, entry.second.partition);
+            if (result.first->second != entry.second.partition)
+                throw std::invalid_argument("Inconsistent stream partition across slices");
+        }
+    }
+    bool full(PartitionId id) const {
+        const auto& part = partitions.at(id);
+        return part.resident >= part.quota;
+    }
     void allocate(StreamTag& owner, StreamTag tag) {
         if (owner.requester || !tag.requester) return;
         if (!tag.stream) throw std::logic_error("Bypass cannot own a line");
+        auto& part = partitions.at(membership.at(tag.stream));
+        if (part.resident >= part.quota) throw std::logic_error("Partition quota exceeded");
+        ++part.resident;
+        part.peak = std::max(part.peak, part.resident);
         owner = tag;
         auto count = ++occupied[tag.stream];
         peak[tag.stream] = std::max(peak[tag.stream], count);
@@ -209,6 +270,9 @@ public:
         --s.resident;
         if (!occupied.at(owner.stream)) throw std::logic_error("Unbalanced SLC quota");
         --occupied.at(owner.stream);
+        auto& part = partitions.at(membership.at(owner.stream));
+        if (!part.resident) throw std::logic_error("Unbalanced partition occupancy");
+        --part.resident;
         if (eviction) ++s.evictions;
         owner = {};
     }
@@ -238,6 +302,11 @@ public:
         usage << "stream,resident_lines,peak_resident_lines\n";
         for (const auto& row : peak)
             usage << row.first << ',' << occupied.at(row.first) << ',' << row.second << '\n';
+        std::ofstream parts(dir+"partition-occupancy.csv");
+        parts.exceptions(std::ios::failbit | std::ios::badbit);
+        parts << "partition,resident_lines,peak_resident_lines\n";
+        for (const auto& row : partitions)
+            parts << row.first << ',' << row.second.resident << ',' << row.second.peak << '\n';
     }
 };
 

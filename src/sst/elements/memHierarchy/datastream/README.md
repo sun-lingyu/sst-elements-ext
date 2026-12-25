@@ -9,24 +9,40 @@ Rebuild Elements and its users together after changing MemEvent layout.
 
 Requester zero is reserved for untagged SST traffic. A tagged stream ID of
 zero bypasses the SLC. Positive IDs (1..65535) are global. CPU requester 1
-and NPU requester 2 can use the same policy and share one quota.
+and NPU requester 2 may share a stream. Different streams may also share
+one partition without sharing priority or allocation policy.
 
-## Version 2 configuration
+## Version 3 configuration
 
 Set the cache's `stream_config` parameter and the endpoint mappings from
 the same text. The device launchers do this with `--stream-config FILE`.
 
 ```text
-version 2
-stream 1 ways=0x3 quota=24 priority=128 read=always write=always
-stream 3 ways=all quota=max priority=8 read=always write=never victim=dirty_only
+version 3
+# CPU and NPU input share a stream. Activations share only its partition.
+partition 10 ways=0x3 quota=24
+partition 20 ways=0x3 quota=128
+stream 1 partition=10 priority=128 read=always write=always
+stream 4 partition=10 priority=96 read=always write=always
+stream 3 partition=20 priority=8 read=always write=never
 cpu_default 1
-range 1 0x100000 0x4000 0
-npu activation 1
+npu activation 4
 npu input 1
 npu output 3
 npu weight 3
 ```
+
+A partition ID is a positive 16-bit integer. Its namespace is independent
+of requester and stream IDs. Declare exactly one partition per referenced
+ID, in any order. Only a partition takes `ways` and `quota`. The quota
+applies to all member streams together, including every requester and
+slice. Different partitions may overlap in ways. Neither the sum of
+quotas nor the sum of mask widths reserves physical capacity.
+
+Each stream names one partition and keeps its own priority, read, write
+and optional victim policy. Stream 0 has no partition. A version 2 file
+remains valid and creates a private partition with the same ID as each
+stream. Built-in presets also use one private partition per stream.
 
 Each positive ID needs one explicit stream record. Reject zero, duplicates,
 unknown options and missing policies. Fields are unordered. Numbers accept
@@ -53,8 +69,10 @@ NPU roles are weight, activation, input, output and other. Mixed lines bypass.
 * Bit 0 of `ways` permits way 0. Use `all`, zero or a bitmap within the
   associativity. Use hex for masks wider than 64 bits. Independently,
   `quota` is 0 through the total number of lines across all slices or
-  `max`. Outstanding fills count from reservation. At quota, only a local
-  same-ID replacement can proceed, even if the set has an empty way.
+  `max`. Outstanding fills count from reservation. At quota, the target set must
+  supply a victim from the same partition. Any member stream can supply
+  that victim if its priority permits. Empty ways cannot grow a full
+  partition. A zero quota permits no allocation.
 * Priority is 0..255. A victim must have priority at most the incoming
   priority. Use the configured replacement policy on eligible ways only.
   A transient eligible line can cause a retry. No eligible way means
@@ -75,7 +93,9 @@ and live checkpoints of replacement or stream state are unsupported.
 Per-requester CSV files add only peak resident lines and denials due to
 quota, way mask and priority. The first failed constraint is counted once.
 `stream-occupancy.csv` measures simultaneous usage per global ID across
-requesters and slices. Do not sum individual peaks. `stream-evictions.csv`
+requesters and slices. `partition-occupancy.csv` records resident and peak
+lines per partition. Each peak measures simultaneous occupancy. Do not
+sum individual peaks. `stream-evictions.csv`
 contains nonzero incoming/evicted ID pairs including self-eviction.
 Controller bytes are logical requests before backend burst splitting.
 

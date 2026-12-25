@@ -29,13 +29,18 @@ cache.addParams(
 )
 if policy:
     cache.addParams(dict(
-        stream_config="""version 2
-stream 65535 ways=all quota=max priority=128 read=always write=always
-stream 10 ways=1 quota=max priority=255 read=always write=always
-stream 11 ways=1 quota=max priority=0 read=always write=always
-stream 12 ways=0 quota=max priority=255 read=always write=always
-stream 13 ways=2 quota=1 priority=128 read=always write=always
-stream 14 ways=all quota=max priority=255 read=never write=never
+        stream_config="""version 3
+partition 1 ways=1 quota=1
+partition 2 ways=2 quota=1
+partition 3 ways=0 quota=max
+partition 4 ways=all quota=max
+stream 65535 partition=4 priority=128 read=always write=always
+stream 10 partition=1 priority=255 read=always write=always
+stream 11 partition=1 priority=0 read=always write=always
+stream 12 partition=3 priority=255 read=always write=always
+stream 13 partition=2 priority=128 read=always write=always
+stream 15 partition=2 priority=200 read=always write=never
+stream 14 partition=4 priority=255 read=never write=never
 """,
         cache_size="512B", associativity=2,
         replacement_policy=os.environ.get("TEST_REPLACEMENT", "drrip"),

@@ -19,14 +19,16 @@ int main() {
     assert(ranges.match(0x107f)==65535 && ranges.match(0x1080,65535)==0);
     assert(ranges.match(0x10c0,65535)==65535);
     const auto& p = c.policy(c.mapped("input"));
-    assert(!p.read && p.write && p.priority==255 && p.quota==2);
-    assert(p.permits(15) && p.permits(0) && !p.permits(1) && !p.permits(16));
+    assert(!p.read && p.write && p.priority==255 && p.partition==65535 && c.partition(p.partition).quota==2);
+    const auto& part = c.partition(p.partition);
+    assert(part.permits(15) && part.permits(0) && !part.permits(1) && !part.permits(16));
     Config wide(prefix+"stream 7 ways=0x10000000000000000 quota=0 priority=0 read=always write=never");
     wide.validate(128,128);
-    assert(wide.policy(7).permits(64) && !wide.policy(7).permits(63));
+    assert(wide.partition(7).permits(64) && !wide.partition(7).permits(63));
     const StreamTag first{65535,65535}, second{1,65535};
     assert(first.key()==UINT32_MAX);
     Ledger l;
+    l.configure(c);
     StreamTag a,b;
     l.allocate(a,first);
     l.allocate(a,second);
@@ -36,6 +38,37 @@ int main() {
     l.release(a,true);
     l.release(b,false);
     assert(l[first].evictions==1 && !l.occupied.at(65535) && l.peak.at(65535)==2);
+    // V3 supports forward references. Each slice joins the same budget.
+    const std::string v3 = "version 3\n";
+    const auto specs = v3+
+        "stream 1 partition=9 priority=0 read=always write=never\n"
+        "stream 2 partition=9 priority=255 read=never write=always\n"
+        "partition 9 quota=2 ways=0x1\n"
+        "partition 8 ways=0x1 quota=0\n";
+    Config shared(specs);
+    shared.validate(16,65536);
+    Ledger group;
+    group.configure(shared);
+    group.allocate(a,{1,1});
+    group.configure(shared);
+    assert(!group.full(9) && group.full(8));
+    group.allocate(b,{2,2});
+    assert(group.full(9) && group.occupied.at(1)==1 && group.occupied.at(2)==1);
+    group.release(b,false);
+    assert(!group.full(9));
+    group.release(a,true);
+    reject(v3+"partition 0 ways=all quota=max");
+    reject(v3+"partition 65536 ways=1 quota=max");
+    reject(v3+"partition 1 ways=all quota=65537");
+    reject(v3+"partition 1 ways=0x10000 quota=2");
+    reject(v3+"partition 1 ways=all quota=max priority=1");
+    reject(v3+"stream 1 partition=2 priority=1 read=never write=always");
+    reject(v3+"stream 1 ways=all quota=max priority=1 read=never write=always");
+    reject(specs+"partition 9 ways=1 quota=2");
+    reject(specs+"stream 1 partition=8 priority=1 read=always write=always");
+    reject(specs+"stream 3 partition=9 priority=1 read=always write=always ways=all");
+    reject(specs+"stream 3 partition=9 priority=1 read=always write=always quota=2");
+    reject(specs+"npu input 3");
     reject("policy 1 0 1");
     reject(prefix+"cpu_default 1");
     reject(prefix+"npu weight 1");

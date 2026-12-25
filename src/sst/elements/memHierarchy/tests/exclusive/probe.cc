@@ -17,7 +17,7 @@ class Probe : public SST::Component {
     bool endpoint;
     unsigned policy;
     const DataStream::StreamTag strong{1,10}, weak{2,11}, excluded{1,12},
-        first{1,13}, second{2,13}, never{1,14}, bypass{2,0};
+        first{1,13}, second{2,15}, never{1,14}, bypass{2,0};
     unsigned mixed;
     using Tagged = DataStream::Requests<Mem>;
     const DataStream::StreamTag low{1, 65535}, high{2, 65535};
@@ -99,10 +99,20 @@ class Probe : public SST::Component {
                 break;
             case 7:
                 check(r && !d.resident(B) && d.resident(B+256) && d.resident(A));
-                check(ledger->peak.at(13) == 1 && ledger->displacements.at({13,13}) == 1);
-                send(new Tagged::Write(never, B+64, 64, Bytes(64, 27), false));
+                check(ledger->full(2) && ledger->displacements.at({15,13}) == 1);
+                // Same full partition, but the old owner cannot evict its higher-priority peer.
+                send(new Tagged::Read(first, B, 64));
                 break;
             case 8:
+                check(r && !d.resident(B) && d.resident(B+256) && (*ledger)[first].priorityDenied == 1);
+                // Stream 15 could recycle its own line, but write allocation is disabled.
+                send(new Tagged::Write(second, B, 64, Bytes(64, 7), false));
+                break;
+            case 9:
+                check(w && !d.resident(B) && d.resident(B+256) && (*ledger)[second].allocations == 1);
+                send(new Tagged::Write(never, B+64, 64, Bytes(64, 27), false));
+                break;
+            case 10:
                 check(w && !d.resident(B+64));
                 send(new Tagged::Read(bypass, B+64, 64));
                 break;

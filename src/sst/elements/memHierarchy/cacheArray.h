@@ -84,6 +84,7 @@ class CacheArray {
             Params params = source;
             streams_ = DataStream::Config(params.find<std::string>("stream_config", ""));
             streams_.validate(associativity_, uint64_t(num_lines_) * params.find<uint64_t>("num_cache_slices",1));
+            DataStream::ledger().configure(streams_);
         }
 
         void validateStream(DataStream::StreamTag tag) const {
@@ -103,19 +104,22 @@ class CacheArray {
                     return nullptr;
             } else if (cmd==Command::GetS ? !p.read : !p.write) return nullptr;
 
-            const bool full = ledger.occupied[tag.stream] >= p.quota;
+            const auto& partition = streams_.partition(p.partition);
+            const bool full = ledger.full(p.partition);
             const auto set = hash_->hash(0, toLineAddr(addr)) % num_sets_;
             bool maskOK=false, quotaOK=false;
             T* blocked=nullptr;
             std::vector<ReplacementInfo*> allowed;
             for (auto* info : rInfo.at(set)) {
                 const auto index = info->getIndex();
-                if (!p.permits(index % associativity_)) continue;
+                if (!partition.permits(index % associativity_)) continue;
                 maskOK=true;
                 auto* line=lines_[index];
-                if (full && line->owner.stream!=tag.stream) continue;
+                const auto* owner = line->owner.requester ? &streams_.policy(line->owner.stream) : nullptr;
+                // A full partition may recycle a line of any member, subject to priority.
+                if (full && (!owner || owner->partition != p.partition)) continue;
                 quotaOK=true;
-                if (line->owner.requester && streams_.policy(line->owner.stream).priority>p.priority) continue;
+                if (owner && owner->priority > p.priority) continue;
                 const auto state = line->getState();
                 if ((state!=I && state!=E && state!=M) || locked(line)) {
                     if (!blocked) blocked=line;
