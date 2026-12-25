@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -35,11 +36,31 @@ struct Partition {
     }
 };
 
+enum class ReadPolicy { Always, FullLineOnly, Never };
+enum class WritePolicy { All, DirtyOnly, FullLineOnly, Never };
+enum class WriteAllocateMode { FetchOnWrite, LazyFetchOnRead, WriteValidate };
+
+inline WriteAllocateMode writeAllocateMode(const std::string& value) {
+    if (value=="fetch_on_write") return WriteAllocateMode::FetchOnWrite;
+    if (value=="lazy_fetch_on_read") return WriteAllocateMode::LazyFetchOnRead;
+    if (value=="write_validate") return WriteAllocateMode::WriteValidate;
+    throw std::invalid_argument("Unknown SLC write_allocate_mode: " + value);
+}
+
 struct StreamPolicy {
     PartitionId partition;
     uint8_t priority;
-    bool read, write;
-    enum Victim { Always, DirtyOnly, Never } victim = Always;
+    ReadPolicy read = ReadPolicy::Always;
+    WritePolicy write = WritePolicy::All;
+
+    bool admitRead(bool full) const {
+        return read==ReadPolicy::Always || (full && read==ReadPolicy::FullLineOnly);
+    }
+    bool admitWrite(bool full, bool cleanWriteback) const {
+        if (write == WritePolicy::Never) return false;
+        if (write == WritePolicy::DirtyOnly && cleanWriteback) return false;
+        return full || write != WritePolicy::FullLineOnly;
+    }
 };
 
 class RegionTable {
@@ -73,10 +94,18 @@ class Config {
         if (value > limit || end != token.size()) throw std::invalid_argument("Invalid stream field: " + token);
         return value;
     }
-    static bool allocate(const std::string& value) {
-        if (value == "never") return false;
-        if (value == "always") return true;
-        throw std::invalid_argument("Expected always or never");
+    static ReadPolicy readPolicy(const std::string& value) {
+        if (value=="always") return ReadPolicy::Always;
+        if (value=="never") return ReadPolicy::Never;
+        if (value=="full_line_only") return ReadPolicy::FullLineOnly;
+        throw std::invalid_argument("Unknown stream read policy: " + value);
+    }
+    static WritePolicy writePolicy(const std::string& value) {
+        if (value=="all") return WritePolicy::All;
+        if (value=="never") return WritePolicy::Never;
+        if (value=="dirty_only") return WritePolicy::DirtyOnly;
+        if (value=="full_line_only") return WritePolicy::FullLineOnly;
+        throw std::invalid_argument("Unknown stream write policy: " + value);
     }
     static std::vector<bool> bitmap(const std::string& value) {
         if (value == "all") return {};
@@ -128,7 +157,7 @@ public:
             // Explicit policies for the built-in CPU and MobileNet presets only.
             for (DataStreamId id : {1,3,4,5,6}) {
                 partitions.emplace(id, Partition{{}, UINT64_MAX});
-                policies.emplace(id, StreamPolicy{id, 128, true, true});
+                policies.emplace(id, StreamPolicy{id, 128});
             }
             mapping["cpu_default"] = 1;
             return;
@@ -173,14 +202,9 @@ public:
                 }
                 if (f[0]=="stream") {
                     const auto pid = version==2 ? id : PartitionId(number(take("partition"),UINT16_MAX));
-                    StreamPolicy p{pid, uint8_t(number(take("priority"),255)),
-                                   allocate(take("read")), allocate(take("write"))};
-                    if (args.count("victim")) {
-                        const auto value = take("victim");
-                        if (value=="dirty_only") p.victim=StreamPolicy::DirtyOnly;
-                        else if (value=="never") p.victim=StreamPolicy::Never;
-                        else if (value!="always") throw std::invalid_argument("Unknown victim policy");
-                    }
+                    StreamPolicy p{pid, uint8_t(number(take("priority"),255))};
+                    if (args.count("read")) p.read = readPolicy(take("read"));
+                    if (args.count("write")) p.write = writePolicy(take("write"));
                     if (!policies.emplace(id,p).second)
                         throw std::invalid_argument("Duplicate stream " + f[1]);
                 }
@@ -219,6 +243,7 @@ struct Counters {
 };
 
 class Ledger {
+    std::optional<WriteAllocateMode> mode;
     std::map<uint32_t, Counters> entries;
     std::map<DataStreamId, PartitionId> membership;
     struct Usage {
@@ -232,7 +257,14 @@ public:
     std::map<DataStreamId,uint64_t> occupied, peak;
     std::map<std::pair<DataStreamId,DataStreamId>,uint64_t> displacements;
     Counters& operator[](StreamTag tag) { return entries[tag.key()]; }
-    void configure(const Config& config) {
+    WriteAllocateMode writeMode() const {
+        if (!mode) throw std::logic_error("Missing required SLC write_allocate_mode");
+        return *mode;
+    }
+    void configure(const Config& config, WriteAllocateMode requested) {
+        if (mode && *mode != requested)
+            throw std::invalid_argument("Inconsistent write_allocate_mode across SLC slices");
+        mode = requested;
         for (const auto& entry : config.partitions) {
             auto result = partitions.emplace(entry.first, Usage{entry.second.quota});
             if (result.first->second.quota != entry.second.quota)

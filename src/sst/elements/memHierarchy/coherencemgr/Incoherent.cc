@@ -733,7 +733,8 @@ MemEventStatus Incoherent::allocateLine(MemEvent * event, PrivateCacheLine* &lin
 
     if (exclusive_ && !line) {
         line = cache_array_->select(event->getBaseAddr(), event->stream, event->getCmd(),
-            [](PrivateCacheLine*) { return false; });
+            [](PrivateCacheLine*) { return false; },
+            event->getSize()==line_size_ && event->getAddr()==event->getBaseAddr());
         if (!line) return MemEventStatus::OK;
     }
     const auto owner = line ? line->owner : DataStream::StreamTag{};

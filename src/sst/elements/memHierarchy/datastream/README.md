@@ -22,8 +22,8 @@ version 3
 # CPU and NPU input share a stream. Activations share only its partition.
 partition 10 ways=0x3 quota=24
 partition 20 ways=0x3 quota=128
-stream 1 partition=10 priority=128 read=always write=always
-stream 4 partition=10 priority=96 read=always write=always
+stream 1 partition=10 priority=128 read=always write=all
+stream 4 partition=10 priority=96 read=always write=all
 stream 3 partition=20 priority=8 read=always write=never
 cpu_default 1
 npu activation 4
@@ -39,10 +39,11 @@ applies to all member streams together, including every requester and
 slice. Different partitions may overlap in ways. Neither the sum of
 quotas nor the sum of mask widths reserves physical capacity.
 
-Each stream names one partition and keeps its own priority, read, write
-and optional victim policy. Stream 0 has no partition. A version 2 file
-remains valid and creates a private partition with the same ID as each
-stream. Built-in presets also use one private partition per stream.
+Each stream names one partition and has its own priority (0..255).
+The optional admission fields default to `read=always write=all`.
+Stream 0 has no partition. Version 2 still places each stream in a private
+partition with the same ID. Both versions use the admission syntax below.
+Built-in presets use one private partition per stream.
 
 Each positive ID needs one explicit stream record. Reject zero, duplicates,
 unknown options and missing policies. Fields are unordered. Numbers accept
@@ -60,12 +61,66 @@ NPU roles are weight, activation, input, output and other. Mixed lines bypass.
 
 ## Allocation and replacement
 
-* A positive ID looks up the whole set. Hits retain the allocating owner.
-  Read and write independently accept `always` or `never` for misses. A
-  declined write forwards the exact bytes. Exclusive reads still promote
-  hits and skip allocation on misses. Exclusive last-copy victims use
-  `victim=always` (default), `dirty_only` or `never`. Declined dirty victims
-  write back. Clean victims may be dropped.
+A positive ID looks up the whole set. Hits retain the allocating owner.
+Writes are write-back on hits even when allocation is disabled. Exclusive
+CPU hits transfer data and dirty responsibility to the upper cache.
+Exclusive demand reads never allocate in the SLC. The NINE endpoint keeps
+its copy on hits. Stream 0 bypasses lookup and allocation.
+
+### Stream admission on a miss
+
+`read=always` admits any read. `read=full_line_only` requires one aligned
+request for exactly one line at the SLC input. Use the size of the fragment
+after splitting at line boundaries, before expanding a lower-level fill.
+Two half-line reads do not qualify. `read=never` admits no reads. The same
+rule applies to demand and prefetch requests.
+
+| write | Partial store | Whole store | Dirty writeback | Clean writeback |
+| --- | --- | --- | --- | --- |
+| `all` | yes | yes | yes | yes |
+| `dirty_only` | yes | yes | yes | no |
+| `full_line_only` | no | yes | yes | yes |
+| `never` | no | no | no | no |
+
+Writebacks in this table carry an entire line. CleanEvict notices without
+data never allocate. All admissions still require a legal way, quota,
+priority and protocol state. A denied store forwards its exact byte range.
+Declined dirty writebacks continue to memory. Clean ones may be dropped.
+
+### Hardware fill mode
+
+Set the required cache parameter `write_allocate_mode` at startup.
+There is no default. Missing and unknown modes are errors. All slices of the
+logical SLC must agree. This setting affects admitted partial writes only.
+An aligned whole-line store or a complete writeback supplies all bytes
+and needs no old data.
+
+* `fetch_on_write` fetches the old line and merges the store.
+* `lazy_fetch_on_read` allocates immediately. Stores accumulate coverage.
+  The first read while the line is incomplete fills the missing bytes,
+  even if the requested bytes were already written.
+* `write_validate` also allocates immediately. A read hits if every
+  requested byte is valid. Otherwise it completes the line.
+
+Once stores cover the line, neither deferred mode needs a fill. Reads
+of missing bytes reuse the reserved way and quota. A fill preserves
+written bytes and serializes subsequent accesses to the same line.
+A dirty partial flush or eviction sends only contiguous valid byte spans.
+A flush waits for all acknowledgements. Reaccess also waits for the drain.
+
+### Migration
+
+Replace ordinary `write=always` with `write=all` and explicitly set
+`write_allocate_mode=fetch_on_write` on the SLC. Old whole-line timing can change because the old-data read disappears.
+For CPU Exclusive map `victim=always`, `victim=dirty_only` and `victim=never`
+to `write=all`, `write=dirty_only` and `write=never`. Remove `victim` and
+`write_fetch`. One stream cannot independently disable ordinary stores
+while accepting dirty writebacks or admit every store while rejecting
+both writebacks. Use distinct stream IDs where mappings permit. Hardware
+fill modes are invalid as stream fields or write values.
+
+### Capacity and replacement
+
 * Bit 0 of `ways` permits way 0. Use `all`, zero or a bitmap within the
   associativity. Use hex for masks wider than 64 bits. Independently,
   `quota` is 0 through the total number of lines across all slices or
@@ -102,4 +157,5 @@ Controller bytes are logical requests before backend burst splitting.
 Run `c++ -std=c++17 -Wall -Wextra -Werror test.cc -o /tmp/stream-test && /tmp/stream-test`
 here for parser and accounting checks. With SST_ROOT set, run
 `../tests/exclusive/run.sh` for backed StandardMem probes including
-partial writes, missing policies on hits, quota sharing and DRRIP set dueling.
+all three hardware modes, read and write admissions, partial drains,
+refill races, missing policies on hits, quota sharing and DRRIP set dueling.

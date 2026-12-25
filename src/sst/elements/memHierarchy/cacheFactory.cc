@@ -183,7 +183,7 @@ void Cache::createCoherenceManager(Params &params) {
     coherenceParams.insert("associativity", params.find<std::string>("associativity", "-1"));
     coherenceParams.insert("lines", params.find<std::string>("lines", "0"));
     coherenceParams.insert("hash_function", params.find<std::string>("hash_function", "0"));
-    for (auto key : {"stream_config", "num_cache_slices", "slice_id", "rrpv_bits",
+    for (auto key : {"stream_config", "write_allocate_mode", "num_cache_slices", "slice_id", "rrpv_bits",
                      "drrip_leader_sets", "drrip_psel_bits", "brrip_throttle",
                      "replacement_seed", "rrip_group"})
         if (params.contains(key)) coherenceParams.insert(key, params.find<std::string>(key));

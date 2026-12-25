@@ -21,6 +21,8 @@ enum class Action { Miss, DirtyPromotion, Writeback };
 struct Domain {
     std::function<void(Address, uint8_t *, size_t, bool)> backing;
     std::function<Bytes *(Address)> resident;
+    // Optional endpoint overlay for partially valid data and pending writes.
+    std::function<bool(Address, size_t, uint8_t*, size_t, bool)> partial;
     std::unordered_map<Address, Bytes *> writebacks;
     std::unordered_map<Address, Bytes *> admissions;
     std::unordered_set<Address> upper;
@@ -52,7 +54,8 @@ struct Domain {
             };
             if (writebacks.count(line))
                 apply(writebacks.at(line));
-            apply(resident(line));
+            if (!partial || !partial(line, offset, data + i, count, write))
+                apply(resident(line));
             if (admissions.count(line))
                 apply(admissions.at(line));
             i += count;

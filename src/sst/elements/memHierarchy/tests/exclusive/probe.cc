@@ -173,7 +173,7 @@ class Probe : public SST::Component {
                 check(payload == Bytes(64, 9));
                 uint8_t change = 42;
                 d.functional(A + 7, &change, 1, true);
-                send(new Mem::Read(A, 64));
+                send(new Tagged::Read(low, A, 64));
             } else {
                 payload.assign(64, 9);
                 payload[7] = 42;
@@ -276,7 +276,7 @@ class Probe : public SST::Component {
         else if (mixed)
             write(A, 42, Eviction | Dirty);
         else if (endpoint)
-            send(new Mem::Write(A, 64, Bytes(64, 9), false));
+            send(new Tagged::Write(low, A, 64, Bytes(64, 9), false));
         else
             write(A, 1, 0);
     }

@@ -11,7 +11,7 @@ static void reject(const std::string& text) {
 
 int main() {
     const std::string prefix = "version 2\n";
-    const auto base = prefix+"stream 65535 ways=0x8001 quota=2 priority=255 read=never write=always\n";
+    const auto base = prefix+"stream 65535 ways=0x8001 quota=2 priority=255 read=never write=all\n";
     Config c(base+"range 1 0x1000 128 65535\nrange 1 0x1080 64 0\nnpu input 65535\ncpu_default 65535");
     c.validate(16,65536);
     const auto& ranges = c.regions.at(1);
@@ -19,7 +19,7 @@ int main() {
     assert(ranges.match(0x107f)==65535 && ranges.match(0x1080,65535)==0);
     assert(ranges.match(0x10c0,65535)==65535);
     const auto& p = c.policy(c.mapped("input"));
-    assert(!p.read && p.write && p.priority==255 && p.partition==65535 && c.partition(p.partition).quota==2);
+    assert(p.read==ReadPolicy::Never && p.write==WritePolicy::All && p.priority==255 && p.partition==65535 && c.partition(p.partition).quota==2);
     const auto& part = c.partition(p.partition);
     assert(part.permits(15) && part.permits(0) && !part.permits(1) && !part.permits(16));
     Config wide(prefix+"stream 7 ways=0x10000000000000000 quota=0 priority=0 read=always write=never");
@@ -28,7 +28,7 @@ int main() {
     const StreamTag first{65535,65535}, second{1,65535};
     assert(first.key()==UINT32_MAX);
     Ledger l;
-    l.configure(c);
+    l.configure(c,WriteAllocateMode::FetchOnWrite);
     StreamTag a,b;
     l.allocate(a,first);
     l.allocate(a,second);
@@ -42,15 +42,17 @@ int main() {
     const std::string v3 = "version 3\n";
     const auto specs = v3+
         "stream 1 partition=9 priority=0 read=always write=never\n"
-        "stream 2 partition=9 priority=255 read=never write=always\n"
+        "stream 2 partition=9 priority=255 read=never write=all\n"
         "partition 9 quota=2 ways=0x1\n"
         "partition 8 ways=0x1 quota=0\n";
     Config shared(specs);
     shared.validate(16,65536);
     Ledger group;
-    group.configure(shared);
+    try { group.writeMode(); throw std::runtime_error("Unconfigured SLC mode accepted"); }
+    catch (const std::logic_error&) {}
+    group.configure(shared,WriteAllocateMode::FetchOnWrite);
     group.allocate(a,{1,1});
-    group.configure(shared);
+    group.configure(shared,WriteAllocateMode::FetchOnWrite);
     assert(!group.full(9) && group.full(8));
     group.allocate(b,{2,2});
     assert(group.full(9) && group.occupied.at(1)==1 && group.occupied.at(2)==1);
@@ -62,12 +64,12 @@ int main() {
     reject(v3+"partition 1 ways=all quota=65537");
     reject(v3+"partition 1 ways=0x10000 quota=2");
     reject(v3+"partition 1 ways=all quota=max priority=1");
-    reject(v3+"stream 1 partition=2 priority=1 read=never write=always");
-    reject(v3+"stream 1 ways=all quota=max priority=1 read=never write=always");
+    reject(v3+"stream 1 partition=2 priority=1 read=never write=all");
+    reject(v3+"stream 1 ways=all quota=max priority=1 read=never write=all");
     reject(specs+"partition 9 ways=1 quota=2");
-    reject(specs+"stream 1 partition=8 priority=1 read=always write=always");
-    reject(specs+"stream 3 partition=9 priority=1 read=always write=always ways=all");
-    reject(specs+"stream 3 partition=9 priority=1 read=always write=always quota=2");
+    reject(specs+"stream 1 partition=8 priority=1 read=always write=all");
+    reject(specs+"stream 3 partition=9 priority=1 read=always write=all ways=all");
+    reject(specs+"stream 3 partition=9 priority=1 read=always write=all quota=2");
     reject(specs+"npu input 3");
     reject("policy 1 0 1");
     reject(prefix+"cpu_default 1");
@@ -86,5 +88,24 @@ int main() {
                              "1 ways=1 quota=0 priority=-1"})
         reject(prefix+"stream "+spec+" read=always write=never");
     reject(prefix+"stream 1 ways=all quota=0 priority=0 read=always write=maybe");
-    reject(prefix+"stream 1 ways=all quota=0 priority=0 read=always");
+    const auto defaults = specs+"stream 3 partition=9 priority=42";
+    const Config config(defaults);
+    assert(config.policy(3).read==ReadPolicy::Always && config.policy(3).write==WritePolicy::All);
+    Config limited(defaults+" read=full_line_only write=full_line_only");
+    const auto& lim = limited.policy(3);
+    assert(!lim.admitRead(false) && lim.admitRead(true));
+    assert(!lim.admitWrite(false,false) && lim.admitWrite(true,false) && lim.admitWrite(true,true));
+    assert(group.writeMode()==WriteAllocateMode::FetchOnWrite);
+    bool rejected=false;
+    try { group.configure(shared,writeAllocateMode("write_validate")); }
+    catch (const std::invalid_argument&) { rejected=true; }
+    assert(rejected && group.writeMode()==WriteAllocateMode::FetchOnWrite);
+    rejected=false;
+    try { writeAllocateMode("all"); }
+    catch (const std::invalid_argument&) { rejected=true; }
+    assert(rejected);
+    for (const auto& option : {"write=always", "read=all", "write=lazy_fetch_on_read", "write=write_validate",
+                               "write=fetch_on_write", "write_allocate_mode=write_validate", "victim=never", "write_fetch=never", "read=dirty_only",
+                               "write=all write=never", "write=unknown"})
+        reject(defaults+" "+option);
 }

@@ -61,6 +61,7 @@ public:
             /* Not required */
             {"cache_line_size",         "(uint) Size of a cache line (aka cache block) in bytes.", "64"},
             {"coherence_protocol",      "(string) Coherence protocol. Options: MESI, MSI, NONE", "MESI"},
+            {"write_allocate_mode", "Required for SLC: fetch_on_write, lazy_fetch_on_read or write_validate"},
             {"stream_config", "Global SLC partitions, stream policies and mappings (v3 or legacy v2)", ""},
             {"rrpv_bits", "RRIP prediction bits (1-8)", "2"},
             {"drrip_leader_sets", "Leader sets per policy per slice", "32"},

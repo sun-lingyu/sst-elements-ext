@@ -26,7 +26,7 @@ Use the standard cache controller, cache array, replacement policy, MSHRs and na
 
 ## Functional endpoint control
 
-The second probe uses ordinary StandardMem reads and writes with a noncoherent L1 endpoint. The optional `functional_cpu` cache parameter exposes the existing 64-byte cache array and outstanding dirty writebacks to the same single-domain functional access hooks. Enable `exclusive_cpu` on the backed controller for those hooks. The endpoint preserves a hit locally. The probe verifies that a synchronous read sees a dirty line, a one-byte functional update survives a timed read, and the cache retains the result. The option defaults to false.
+The second probe uses tagged StandardMem reads and writes with a noncoherent L1 endpoint. The optional `functional_cpu` cache parameter exposes the existing 64-byte cache array and outstanding dirty writebacks to the same single-domain functional access hooks. Enable `exclusive_cpu` on the backed controller for those hooks. The endpoint preserves a hit locally. The probe verifies that a synchronous read sees a dirty line, a one-byte functional update survives a timed read, and the cache retains the result. The option defaults to false.
 
 ## Mixed endpoint
 
@@ -34,7 +34,7 @@ Set `cache_type=mixed`, `L1=1`, `coherence_protocol=none`, 64-byte lines and
 an aligned, nonzero `mixed_split`. Connect the tagged StandardMem endpoints
 through a Bus. The L1 parameter selects the endpoint state machine. The
 lower address window uses the exclusive victim protocol. The upper window
-uses noninclusive, nonexclusive, write-back and write-allocate behavior.
+uses a noninclusive, nonexclusive write-back endpoint with stream admission.
 `victim_requester` and `endpoint_requester` default to 1 and 2. They must be
 distinct nonzero 16-bit values. Cached requests must fit in one line and
 match both the requester and its physical window. Validate bypass addresses
@@ -47,3 +47,14 @@ Use a single worker, no prefetcher and one functional victim domain.
 count unsuccessful insertion attempts, including repeated attempts.
 Run `run.sh` to exercise both directions with conflicting lines and real
 payloads, then verify that a request with a mismatched tag is rejected.
+
+## Admission and partial writes
+
+The backed write probe crosses all three hardware fill modes with all
+four stream write policies. It runs the NINE endpoint plus standalone and
+mixed Exclusive victim paths. Each run verifies the actual hardware mode.
+The endpoint checks split reads, hit behavior, exact data, legal ways,
+one-line quotas, disjoint dirty spans, flush with and without invalidation,
+and a write and second read queued behind a fill. The Exclusive cases
+check dirty promotion and refused writebacks. See the
+[policy reference](../../datastream/README.md) for the admission matrix.

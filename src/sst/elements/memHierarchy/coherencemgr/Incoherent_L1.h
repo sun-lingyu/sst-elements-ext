@@ -18,6 +18,8 @@
 
 #include <iostream>
 #include <array>
+#include <map>
+#include <unordered_map>
 
 #include "sst/elements/memHierarchy/coherencemgr/coherenceController.h"
 #include "sst/elements/memHierarchy/lineTypes.h"
@@ -202,6 +204,23 @@ private:
     bool victimRequest(MemEvent* event) const;
     Statistic<uint64_t>* displaced_[2] = {};
     Statistic<uint64_t>* rejected_[2] = {};
+    // Only incomplete lines need a mask. Their allocation policy remains
+    // attached to the owner, even when another stream hits the line.
+    struct Partial {
+        std::vector<uint8_t> valid;
+        bool dirty;
+    };
+    std::unordered_map<Addr, Partial> partial_;
+    struct Drain {
+        bool flushing;
+        std::map<size_t, std::vector<uint8_t>> spans;
+    };
+    std::unordered_map<Addr, Drain> drains_;
+    State readState(L1CacheLine*, MemEvent*);
+    void markWritten(L1CacheLine*, size_t, size_t);
+    void mergeFill(L1CacheLine*, MemEvent*);
+    void drainPartial(L1CacheLine*, bool);
+    bool functionalPartial(Addr, size_t, uint8_t*, size_t, bool);
     bool functional_cpu_ = false;
     CacheArray<L1CacheLine>* cache_array_ = nullptr;
 

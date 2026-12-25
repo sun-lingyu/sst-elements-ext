@@ -52,6 +52,7 @@ class CacheArray {
         vector<T*>      lines_; // The actual cache
         State* setStates;
         DataStream::Config streams_;
+        bool stream_cache_ = false;
         std::map<unsigned int, std::vector<ReplacementInfo*> > rInfo;   // Lookup a vector of replacementInfo by set ID
     public:
 
@@ -82,27 +83,39 @@ class CacheArray {
 
         void configureStreams(const Params& source) {
             Params params = source;
+            // Generic untagged SST caches do not participate in the SLC.
+            if (!params.contains("write_allocate_mode")) {
+                if (params.contains("stream_config") || params.find<bool>("exclusive_cpu",false) ||
+                    params.find<bool>("mixed_endpoint",false) || params.find<bool>("functional_cpu",false))
+                    throw std::invalid_argument("Missing required SLC write_allocate_mode");
+                return;
+            }
+            stream_cache_ = true;
             streams_ = DataStream::Config(params.find<std::string>("stream_config", ""));
             streams_.validate(associativity_, uint64_t(num_lines_) * params.find<uint64_t>("num_cache_slices",1));
-            DataStream::ledger().configure(streams_);
+            DataStream::ledger().configure(streams_, DataStream::writeAllocateMode(
+                params.find<std::string>("write_allocate_mode")));
         }
 
         void validateStream(DataStream::StreamTag tag) const {
-            if (tag.requester && tag.stream) streams_.policy(tag.stream);
+            if (!tag.requester || !tag.stream) return;
+            if (!stream_cache_) throw std::invalid_argument("Missing required SLC write_allocate_mode");
+            streams_.policy(tag.stream);
         }
 
         // Null means policy denial. Return a transient line only when it is
         // the last legal option, so the existing MSHR can wait for it.
         template<class Locked>
-        T* select(Addr addr, DataStream::StreamTag tag, Command cmd, Locked locked) {
+        T* select(Addr addr, DataStream::StreamTag tag, Command cmd, Locked locked,
+                  bool fullRequest, bool cleanWriteback = false) {
             if (!tag.requester) return findReplacementCandidate(addr);
             auto& ledger = DataStream::ledger();
             const auto& p = streams_.policy(tag.stream);
-            using Policy = DataStream::StreamPolicy;
-            if (cmd==Command::PutE || cmd==Command::PutM) {
-                if (p.victim==Policy::Never || (cmd==Command::PutE && p.victim==Policy::DirtyOnly))
-                    return nullptr;
-            } else if (cmd==Command::GetS ? !p.read : !p.write) return nullptr;
+            if (cmd == Command::GetS || cmd == Command::GetSX) {
+                if (!p.admitRead(fullRequest)) return nullptr;
+            } else if (!p.admitWrite(fullRequest, cleanWriteback || cmd == Command::PutE)) {
+                return nullptr;
+            }
 
             const auto& partition = streams_.partition(p.partition);
             const bool full = ledger.full(p.partition);

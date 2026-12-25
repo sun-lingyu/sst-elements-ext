@@ -538,6 +538,12 @@ SST::Event* StandardInterface::MemEventConverter::convert(StandardMem::Write* re
     Addr base_addr = (iface->line_size_ == 0 || noncacheable) ? req->pAddr : req->pAddr & iface->base_addr_mask_;
     MemEvent* write = new MemEvent(iface->getName(), req->pAddr, base_addr, Command::Write, req->data);
 
+    // A NINE writeback uses the ordinary write path, with its original
+    // clean/dirty classification. Only Exclusive transfers ownership.
+    if (!req->getFlag(ExclusiveCPU::Cpu) && req->getFlag(ExclusiveCPU::Eviction)) {
+        write->setEvict(true);
+        write->setDirty(req->getFlag(ExclusiveCPU::Dirty));
+    }
     if (req->getFlag(ExclusiveCPU::Cpu)) {
         // Every victim consumes a bridge credit until AckPut, even if the CPU
         // itself does not expect a response. Never synthesize a posted ack.
