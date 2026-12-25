@@ -146,6 +146,7 @@ public:
     bool handleFlushLineInv(MemEvent * event, bool in_mshr) override;
     bool handleNULLCMD(MemEvent * event, bool in_mshr) override;
     bool handleGetSResp(MemEvent * event, bool in_mshr) override;
+    bool handleWriteResp(MemEvent* event, bool in_mshr) override;
     bool handleGetXResp(MemEvent * event, bool in_mshr) override;
     bool handleFlushLineResp(MemEvent * event, bool in_mshr) override;
     bool handleNACK(MemEvent * event, bool in_mshr) override;
@@ -164,7 +165,7 @@ private:
 
     MemEventStatus processCacheMiss(MemEvent * event, L1CacheLine * line, bool in_mshr);
     MemEventStatus allocateMSHR(MemEvent * event, bool fwdReq, int pos = -1);
-    L1CacheLine * allocateLine(MemEvent * event, L1CacheLine * line);
+    L1CacheLine * allocateLine(MemEvent * event, L1CacheLine * line, bool& denied);
     bool handleEviction (Addr addr, L1CacheLine*& line);
     void cleanUpAfterRequest(MemEvent * event, bool in_mshr);
     void cleanUpAfterResponse(MemEvent * event, bool in_mshr);

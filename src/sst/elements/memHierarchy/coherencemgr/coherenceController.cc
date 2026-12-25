@@ -17,6 +17,7 @@
 #include <sst/core/sst_config.h>
 
 #include "coherencemgr/coherenceController.h"
+#include "exclusive.h"
 
 using namespace SST;
 using namespace SST::MemHierarchy;
@@ -138,6 +139,11 @@ ReplacementPolicy* CoherenceController::createReplacementPolicy(uint64_t lines, 
     std::string policy = params.find<std::string>("replacement_policy", "lru");
     to_lower(policy);
 
+    if (policy == "srrip" || policy == "brrip" || policy == "drrip") {
+        params.insert("replacement_policy", policy, true);
+        return loadAnonymousSubComponent<ReplacementPolicy>("memHierarchy.replacement.rrip",
+                "replacement", slotnum, ComponentInfo::SHARE_NONE, params, lines, assoc);
+    }
     if (policy == "lru") {
         if (L1) return loadAnonymousSubComponent<ReplacementPolicy>("memHierarchy.replacement.lru", "replacement", slotnum, ComponentInfo::SHARE_NONE, emptyparams, lines, assoc);
         else    return loadAnonymousSubComponent<ReplacementPolicy>("memHierarchy.replacement.lru-opt", "replacement", slotnum, ComponentInfo::SHARE_NONE, emptyparams, lines, assoc);
@@ -153,7 +159,7 @@ ReplacementPolicy* CoherenceController::createReplacementPolicy(uint64_t lines, 
     if (policy == "random") return loadAnonymousSubComponent<ReplacementPolicy>("memHierarchy.replacement.random", "replacement", slotnum, ComponentInfo::SHARE_NONE, emptyparams, lines, assoc);
     if (policy == "nmru")   return loadAnonymousSubComponent<ReplacementPolicy>("memHierarchy.replacement.nmru", "replacement", slotnum, ComponentInfo::SHARE_NONE, emptyparams, lines, assoc);
 
-    debug_->fatal(CALL_INFO, -1, "%s, Invalid param: replacement_policy - supported policies are 'lru', 'lfu', 'random', 'mru', and 'nmru'. You specified '%s'.\n", getName().c_str(), policy.c_str());
+    debug_->fatal(CALL_INFO, -1, "%s, Invalid param: replacement_policy - supported policies are 'lru', 'lfu', 'random', 'mru', 'nmru', 'srrip', 'brrip', and 'drrip'. You specified '%s'.\n", getName().c_str(), policy.c_str());
     return nullptr;
 }
 
@@ -595,6 +601,31 @@ void CoherenceController::clearRetryBuffer() {
 
 
 /* Listener callbacks */
+// A final upper-level copy cannot remain in limbo when SLC policy
+// denies admission. Keep a real dirty payload visible until DRAM retires it.
+void CoherenceController::declineVictim(MemEvent* event) {
+    auto& d = ExclusiveCPU::domain();
+    auto addr = event->getBaseAddr();
+    if (!d.admissions.erase(addr) || event->getPayload().size()!=line_size_)
+        throw std::logic_error("Invalid refused CPU victim");
+    d.upper.erase(addr);
+    if (event->getCmd()==Command::PutM) {
+        auto* put = new MemEvent(cachename_,addr,addr,Command::PutM,event->getPayload());
+        put->stream = event->stream;
+        put->setDirty(true);
+        put->setRqstr(cachename_);
+        if (!d.writebacks.emplace(addr,&put->getPayload()).second)
+            throw std::logic_error("Dirty victim writeback already in progress");
+        ++d.refusedDirty;
+        ++d.spills;
+        ++DataStream::ledger()[put->stream].writebacks;
+        d.observe(addr,ExclusiveCPU::Action::Writeback);
+        forwardByAddress(put, timestamp_ + access_latency_);
+    } else ++d.refusedClean;
+    d.check(addr);
+    forwardByDestination(event->makeResponse(),timestamp_ + tag_latency_);
+}
+
 void CoherenceController::notifyListenerOfAccess(MemEvent * event, NotifyAccessType access_type, NotifyResultType result_type) {
     if (event->stream.requester && !event->isPrefetch()) {
         auto& s = DataStream::ledger()[event->stream];

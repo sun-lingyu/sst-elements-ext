@@ -51,6 +51,7 @@ class CacheArray {
         unsigned int    banks_;
         vector<T*>      lines_; // The actual cache
         State* setStates;
+        DataStream::Config streams_;
         std::map<unsigned int, std::vector<ReplacementInfo*> > rInfo;   // Lookup a vector of replacementInfo by set ID
     public:
 
@@ -78,6 +79,56 @@ class CacheArray {
 
         /** Identify a replacement candidate using the replacement manager */
         T * findReplacementCandidate(Addr addr);
+
+        void configureStreams(const Params& source) {
+            Params params = source;
+            streams_ = DataStream::Config(params.find<std::string>("stream_config", ""));
+            streams_.validate(associativity_, uint64_t(num_lines_) * params.find<uint64_t>("num_cache_slices",1));
+        }
+
+        void validateStream(DataStream::StreamTag tag) const {
+            if (tag.requester && tag.stream) streams_.policy(tag.stream);
+        }
+
+        // Null means policy denial. Return a transient line only when it is
+        // the last legal option, so the existing MSHR can wait for it.
+        template<class Locked>
+        T* select(Addr addr, DataStream::StreamTag tag, Command cmd, Locked locked) {
+            if (!tag.requester) return findReplacementCandidate(addr);
+            auto& ledger = DataStream::ledger();
+            const auto& p = streams_.policy(tag.stream);
+            using Policy = DataStream::StreamPolicy;
+            if (cmd==Command::PutE || cmd==Command::PutM) {
+                if (p.victim==Policy::Never || (cmd==Command::PutE && p.victim==Policy::DirtyOnly))
+                    return nullptr;
+            } else if (cmd==Command::GetS ? !p.read : !p.write) return nullptr;
+
+            const bool full = ledger.occupied[tag.stream] >= p.quota;
+            const auto set = hash_->hash(0, toLineAddr(addr)) % num_sets_;
+            bool maskOK=false, quotaOK=false;
+            T* blocked=nullptr;
+            std::vector<ReplacementInfo*> allowed;
+            for (auto* info : rInfo.at(set)) {
+                const auto index = info->getIndex();
+                if (!p.permits(index % associativity_)) continue;
+                maskOK=true;
+                auto* line=lines_[index];
+                if (full && line->owner.stream!=tag.stream) continue;
+                quotaOK=true;
+                if (line->owner.requester && streams_.policy(line->owner.stream).priority>p.priority) continue;
+                const auto state = line->getState();
+                if ((state!=I && state!=E && state!=M) || locked(line)) {
+                    if (!blocked) blocked=line;
+                } else allowed.push_back(info);
+            }
+            if (!allowed.empty()) return lines_[replacement_mgr_->findBestCandidate(allowed)];
+            if (blocked) return blocked;
+            auto& counts=ledger[tag];
+            if (!maskOK) ++counts.wayDenied;
+            else if (!quotaOK) ++counts.quotaDenied;
+            else ++counts.priorityDenied;
+            return nullptr;
+        }
 
         /** Replace a line with address 'addr' and update its replacement info */
         void replace(Addr addr, T* candidate);
@@ -208,7 +259,7 @@ void CacheArray<T>::replace(Addr addr, T* candidate) {
     replacement_mgr_->replaced(index);
     candidate->reset();
     candidate->setAddr(addr);
-    replacement_mgr_->update(index, lines_[index]->getReplacementInfo());
+    replacement_mgr_->inserted(index, lines_[index]->getReplacementInfo());
 }
 
 template <class T>

@@ -20,6 +20,8 @@
 #include "sst/core/rng/marsaglia.h"
 
 #include "memEvent.h"
+#include <memory>
+#include <map>
 
 using namespace std;
 
@@ -98,6 +100,7 @@ class ReplacementPolicy : public SubComponent{
 
         // Update state
         virtual void update(uint64_t id, ReplacementInfo * rInfo) = 0;
+        virtual void inserted(uint64_t id, ReplacementInfo* info) { update(id, info); }
         virtual void replaced(uint64_t id) = 0;
 
         // Get replacement candidates
@@ -109,6 +112,71 @@ class ReplacementPolicy : public SubComponent{
             SST::SubComponent::serialize_order(ser);
         }
         ImplementVirtualSerializable(SST::MemHierarchy::ReplacementPolicy);
+};
+
+class RRIP : public ReplacementPolicy {
+    uint64_t ways, sets, best = 0, seed;
+    uint32_t maximum, leaders, throttle, pmax;
+    std::string mode;
+    std::vector<uint8_t> values;
+    // Shared by the slices of one logical SLC in the single-worker model.
+    std::shared_ptr<uint32_t> selector;
+public:
+    SST_ELI_REGISTER_SUBCOMPONENT(RRIP, "memHierarchy", "replacement.rrip", SST_ELI_ELEMENT_VERSION(1,0,0),
+        "Static, bimodal and dynamic RRIP", SST::MemHierarchy::ReplacementPolicy);
+    RRIP(ComponentId_t id, Params& params, uint64_t lines, uint64_t assoc) :
+        ReplacementPolicy(id, params, lines, assoc), ways(assoc), sets(lines/assoc), values(lines) {
+        mode = params.find<std::string>("replacement_policy","srrip");
+        auto bits = params.find<unsigned>("rrpv_bits",2);
+        auto pbits = params.find<unsigned>("drrip_psel_bits",10);
+        throttle = params.find<unsigned>("brrip_throttle",32);
+        leaders = std::min<uint64_t>(params.find<unsigned>("drrip_leader_sets",32), (sets-1)/2);
+        if (!bits || bits>8 || !pbits || pbits>31 || !throttle || (mode=="drrip" && !leaders))
+            throw std::invalid_argument("Invalid RRIP parameters (DRRIP needs at least three sets per slice)");
+        maximum = (1u << bits)-1;
+        pmax = (1u << pbits)-1;
+        seed = params.find<uint64_t>("replacement_seed",1) + params.find<unsigned>("slice_id",0);
+        static std::map<std::string,std::weak_ptr<uint32_t>> groups;
+        auto& group = groups[params.find<std::string>("rrip_group","slc")];
+        selector = group.lock();
+        if (!selector) group = selector = std::make_shared<uint32_t>(pmax/2);
+    }
+    bool checkCompatibility(ReplacementInfo*) override { return true; }
+    void replaced(uint64_t id) override { values[id] = maximum; }
+    void update(uint64_t id, ReplacementInfo* info) override {
+        if (info->getState()==E || info->getState()==M || info->getState()==S) values[id]=0;
+    }
+    void inserted(uint64_t id, ReplacementInfo*) override {
+        bool bimodal = mode=="brrip";
+        if (mode=="drrip") {
+            // Evenly spaced leader sets, selected by the local set index.
+            const auto set = id / ways;
+            const auto slot = set * (2*leaders) / sets;
+            if (set == (slot*sets + 2*leaders-1)/(2*leaders)) {
+                bimodal = slot & 1;
+                if (bimodal && *selector) --*selector;
+                if (!bimodal && *selector < pmax) ++*selector;
+            } else bimodal = *selector > pmax/2;
+        }
+        // SplitMix64 keeps simulation repeats independent of host RNGs.
+        uint64_t z = (seed += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        values[id] = bimodal && (z ^ (z >> 31)) % throttle ? maximum : maximum-1;
+    }
+    uint64_t findBestCandidate(std::vector<ReplacementInfo*>& allowed) override {
+        best = allowed.front()->getIndex();
+        for (auto* line : allowed) {
+            if (line->getState()==I) return best=line->getIndex();
+            if (values[line->getIndex()] > values[best]) best=line->getIndex();
+        }
+        const unsigned age = maximum-values[best];
+        for (auto* line : allowed) values[line->getIndex()] += age;
+        return best;
+    }
+    uint64_t getBestCandidate() override { return best; }
+    RRIP() = default;
+    NotSerializable(RRIP)
 };
 
 /* ------------------------------------------------------------------------------------------
@@ -723,7 +791,7 @@ public:
                 return bestCandidate;
             }
         }
-        bestCandidate = rInfo[(gen->generateNextUInt64() % ways)]->getIndex();
+        bestCandidate = rInfo[(gen->generateNextUInt64() % rInfo.size())]->getIndex();
         return bestCandidate;
     }
 
@@ -789,19 +857,18 @@ public:
 
     // Return an empty slot if one exists, otherwise return any slot that is not the most-recently used in the set
     uint64_t findBestCandidate(std::vector<ReplacementInfo*> &rInfo) override {
-        for (uint64_t i = 0; i < ways; i++) {
+        for (uint64_t i = 0; i < rInfo.size(); i++) {
             if (rInfo[i]->getState() == I) {
                 bestCandidate = rInfo[i]->getIndex();
                 return bestCandidate;
             }
         }
-        uint64_t setBegin = rInfo[0]->getIndex();
-        uint64_t index = gen->generateNextUInt64() % (ways-1);
-        if (index < array[setBegin/ways])
-            bestCandidate = setBegin + index;
-        else
-            bestCandidate = setBegin + index + 1;
-
+        const auto mru = array[rInfo.front()->getIndex()/ways];
+        std::vector<uint64_t> choices;
+        for (auto* line : rInfo)
+            if (line->getIndex() % ways != mru) choices.push_back(line->getIndex());
+        bestCandidate = choices.empty() ? rInfo.front()->getIndex()
+                                       : choices[gen->generateNextUInt64() % choices.size()];
         return bestCandidate;
     }
 

@@ -27,6 +27,8 @@ struct Domain {
     std::function<void(Address, Action)> observe = [](Address, Action) {};
     uint64_t clean = 0, dirty = 0, promotions = 0, dirtyPromotions = 0, misses = 0, victims = 0,
              spills = 0, checks = 0, bypass = 0, nacks = 0, races = 0;
+    // Rejected admissions are still acknowledged to the CPU bridge.
+    uint64_t refusedClean = 0, refusedDirty = 0;
     void check(Address addr) {
         ++checks;
         if (upper.count(addr) && resident(addr))

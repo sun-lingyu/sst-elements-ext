@@ -1,10 +1,13 @@
 import os
 import sst
 
-endpoint = os.environ.get("TEST_CPU_ENDPOINT") == "1"
+sst.setProgramOption("timebase", "1ps")
+policy = int(os.environ.get("TEST_POLICY", 0))
+endpoint = bool(policy) or os.environ.get("TEST_CPU_ENDPOINT") == "1"
 
 cpu = sst.Component("probe", "victimtest.Probe")
 cpu.addParam("endpoint", endpoint)
+cpu.addParam("policy", policy)
 mixed = int(os.environ.get("TEST_MIXED", "0"))
 cpu.addParam("mixed", mixed)
 port = cpu.setSubComponent("memory", "memHierarchy.standardInterface")
@@ -24,6 +27,23 @@ cache.addParams(
         mshr_num_entries=2,
     )
 )
+if policy:
+    cache.addParams(dict(
+        stream_config="""version 2
+stream 65535 ways=all quota=max priority=128 read=always write=always
+stream 10 ways=1 quota=max priority=255 read=always write=always
+stream 11 ways=1 quota=max priority=0 read=always write=always
+stream 12 ways=0 quota=max priority=255 read=always write=always
+stream 13 ways=2 quota=1 priority=128 read=always write=always
+stream 14 ways=all quota=max priority=255 read=never write=never
+""",
+        cache_size="512B", associativity=2,
+        replacement_policy=os.environ.get("TEST_REPLACEMENT", "drrip"),
+    ))
+else:
+    cache.addParam("stream_config", "version 2\nstream 65535 ways=all quota=max priority=128 read=always write=always")
+if policy == 3:
+    cache.addParams(dict(drrip_leader_sets=1, brrip_throttle=65536, replacement_seed=1))
 if mixed:
     cache.addParams(dict(cache_type="mixed", mixed_split=65536, L1=1))
 ram = sst.Component("ram", "memHierarchy.MemController")

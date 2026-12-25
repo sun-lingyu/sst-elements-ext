@@ -15,6 +15,9 @@ class Probe : public SST::Component {
     Domain *domain;
     static constexpr Address A = 4096, B = 4352;
     bool endpoint;
+    unsigned policy;
+    const DataStream::StreamTag strong{1,10}, weak{2,11}, excluded{1,12},
+        first{1,13}, second{2,13}, never{1,14}, bypass{2,0};
     unsigned mixed;
     using Tagged = DataStream::Requests<Mem>;
     const DataStream::StreamTag low{1, 65535}, high{2, 65535};
@@ -43,6 +46,74 @@ class Probe : public SST::Component {
         auto *r = dynamic_cast<Mem::ReadResp *>(event);
         auto *w = dynamic_cast<Mem::WriteResp *>(event);
         auto &d = *domain;
+        if (policy == 3) {
+            // Four consecutive fills per set. Leaders 0 and 2 move PSEL above
+            // and back below the midpoint before followers 1 and 3 run.
+            check(r && r->data == Bytes(64, 0));
+            const auto set = stage / 4;
+            const auto base = A + 64 * set;
+            if (++stage % 4 == 0) {
+                const bool bimodal = set == 1 || set == 2;
+                check(!d.resident(base) && d.resident(base+768));
+                check(bool(d.resident(base+256)) == bimodal);
+                check(bool(d.resident(base+512)) != bimodal);
+            }
+            if (stage == 16) {
+                std::cout << "PASS DRRIP leader and follower eviction order" << std::endl;
+                primaryComponentOKToEndSim();
+            } else {
+                send(new Tagged::Read(low, A + 64*(stage/4) + 256*(stage%4), 64));
+            }
+            return;
+        }
+        if (policy) {
+            // A and B map to the same set. The two allowed ways are disjoint.
+            switch (stage++) {
+            case 0:
+                check(w && d.resident(A));
+                send(new Tagged::Read(policy == 2 ? DataStream::StreamTag{1,99} : weak, A, 64));
+                break;
+            case 1:
+                check(r && r->data == Bytes(64, 9) && (*ledger)[strong].resident == 1);
+                send(new Tagged::Write(weak, B+7, 3, Bytes(3, 17), false));
+                break;
+            case 2:
+                check(w && !d.resident(B) && (*ledger)[weak].priorityDenied == 1);
+                send(new Tagged::Read(never, B+6, 5));
+                break;
+            case 3:
+                check(r && r->data == Bytes({0,17,17,17,0}) && !d.resident(B));
+                send(new Tagged::Read(excluded, B, 64));
+                break;
+            case 4:
+                check(r && (*ledger)[excluded].wayDenied == 1 && !d.resident(B));
+                send(new Tagged::Read(first, B, 64));
+                break;
+            case 5:
+                check(r && d.resident(B) && d.resident(A));
+                send(new Tagged::Read(second, B+64, 64));
+                break;
+            case 6:
+                check(r && !d.resident(B+64) && (*ledger)[second].quotaDenied == 1);
+                send(new Tagged::Read(second, B+256, 64));
+                break;
+            case 7:
+                check(r && !d.resident(B) && d.resident(B+256) && d.resident(A));
+                check(ledger->peak.at(13) == 1 && ledger->displacements.at({13,13}) == 1);
+                send(new Tagged::Write(never, B+64, 64, Bytes(64, 27), false));
+                break;
+            case 8:
+                check(w && !d.resident(B+64));
+                send(new Tagged::Read(bypass, B+64, 64));
+                break;
+            default:
+                check(r && r->data == Bytes(64, 27) && !d.resident(B+64));
+                check((*ledger)[never].allocations == 0 && (*ledger)[bypass].misses == 0);
+                std::cout << "PASS stream policies and partial writes" << std::endl;
+                primaryComponentOKToEndSim();
+            }
+            return;
+        }
         if (mixed) {
             auto& upper = (*ledger)[high];
             auto& lower = (*ledger)[low];
@@ -166,9 +237,11 @@ class Probe : public SST::Component {
     SST_ELI_REGISTER_COMPONENT(Probe, "victimtest", "Probe", SST_ELI_ELEMENT_VERSION(1, 0, 0),
                                "Exercise exclusive line handoff", COMPONENT_CATEGORY_PROCESSOR)
     SST_ELI_DOCUMENT_SUBCOMPONENT_SLOTS({"memory", "Memory", "SST::Interfaces::StandardMem"})
-    SST_ELI_DOCUMENT_PARAMS({"mixed", "1 for mixed, 2 for a mismatched requester", "0"},
+    SST_ELI_DOCUMENT_PARAMS({"policy", "Test stream policies or an unknown ID", "0"},
+                            {"mixed", "1 for mixed, 2 for a mismatched requester", "0"},
                             {"endpoint", "Test the ordinary endpoint cache", "false"})
     Probe(SST::ComponentId_t id, SST::Params &params) : Component(id) {
+        policy = params.find<unsigned>("policy", 0);
         endpoint = params.find<bool>("endpoint", false);
         memory = loadUserSubComponent<Mem>("memory", SST::ComponentInfo::SHARE_NONE,
                                            getTimeConverter("1ps"),
@@ -184,7 +257,11 @@ class Probe : public SST::Component {
     }
     void setup() override {
         memory->setup();
-        if (mixed == 2)
+        if (policy == 3)
+            send(new Tagged::Read(low, A, 64));
+        else if (policy)
+            send(new Tagged::Write(strong, A, 64, Bytes(64, 9), false));
+        else if (mixed == 2)
             send(new Tagged::Read(high, A, 64));
         else if (mixed)
             write(A, 42, Eviction | Dirty);

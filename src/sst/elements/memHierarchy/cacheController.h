@@ -61,6 +61,13 @@ public:
             /* Not required */
             {"cache_line_size",         "(uint) Size of a cache line (aka cache block) in bytes.", "64"},
             {"coherence_protocol",      "(string) Coherence protocol. Options: MESI, MSI, NONE", "MESI"},
+            {"stream_config", "Version 2 global SLC policy and mappings", ""},
+            {"rrpv_bits", "RRIP prediction bits (1-8)", "2"},
+            {"drrip_leader_sets", "Leader sets per policy per slice", "32"},
+            {"drrip_psel_bits", "DRRIP selector bits", "10"},
+            {"brrip_throttle", "One in N BRRIP insertions uses max-1", "32"},
+            {"replacement_seed", "BRRIP random seed", "1"},
+            {"rrip_group", "Shared DRRIP selector name", "slc"},
             {"mixed_split", "First byte of the upper noninclusive requester window in mixed mode", "0"},
             {"victim_requester", "Exclusive requester below mixed_split", "1"},
             {"endpoint_requester", "Write-allocate requester at or above mixed_split", "2"},

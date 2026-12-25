@@ -53,6 +53,7 @@ public:
      * Event handlers - one per event type
      * Handlers return whether the event was accepted (true) or rejected (false)
      *********************************************************************************/
+    void declineVictim(MemEvent* event);
     virtual bool handleNULLCMD(MemEvent * event, bool in_mshr);
     virtual bool handleGetS(MemEvent * event, bool in_mshr);
     virtual bool handleWrite(MemEvent * event, bool in_mshr);

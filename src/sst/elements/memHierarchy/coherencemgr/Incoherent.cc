@@ -56,6 +56,7 @@ Incoherent::Incoherent(SST::ComponentId_t id, Params& params, Params& owner_para
     HashFunction * ht = createHashFunction(params);
 
     cache_array_ = new CacheArray<PrivateCacheLine>(debug_, lines, assoc, line_size_, rmgr, ht);
+    cache_array_->configureStreams(params);
     cache_array_->setBanked(params.find<uint64_t>("banks", 0));
 
     stat_event_state_[(int)Command::GetS][I] = registerStatistic<uint64_t>("stateEvent_GetS_I");
@@ -164,6 +165,7 @@ Incoherent::Incoherent(SST::ComponentId_t id, Params& params, Params& owner_para
  ***********************************************************************************************************/
 
 bool Incoherent::handleGetS(MemEvent * event, bool in_mshr) {
+    cache_array_->validateStream(event->stream);
     Addr addr = event->getBaseAddr();
     PrivateCacheLine * line = cache_array_->lookup(addr, true);
     if (exclusive_) {
@@ -275,6 +277,7 @@ bool Incoherent::handleGetS(MemEvent * event, bool in_mshr) {
 
 
 bool Incoherent::handleGetX(MemEvent * event, bool in_mshr) {
+    cache_array_->validateStream(event->stream);
     Addr addr = event->getBaseAddr();
     PrivateCacheLine * line = cache_array_->lookup(addr, true);
     State state = line ? line->getState() : I;
@@ -346,11 +349,13 @@ bool Incoherent::handleGetX(MemEvent * event, bool in_mshr) {
 
 
 bool Incoherent::handleGetSX(MemEvent * event, bool in_mshr) {
+    cache_array_->validateStream(event->stream);
     return handleGetX(event, in_mshr);
 }
 
 
 bool Incoherent::handleFlushLine(MemEvent * event, bool in_mshr) {
+    cache_array_->validateStream(event->stream);
     Addr addr = event->getBaseAddr();
     PrivateCacheLine * line = cache_array_->lookup(addr, false);
     State state = line ? line->getState() : I;
@@ -401,6 +406,7 @@ bool Incoherent::handleFlushLine(MemEvent * event, bool in_mshr) {
 
 
 bool Incoherent::handleFlushLineInv(MemEvent * event, bool in_mshr) {
+    cache_array_->validateStream(event->stream);
     Addr addr = event->getBaseAddr();
     PrivateCacheLine * line = cache_array_->lookup(addr, false);
     State state = line ? line->getState() : I;
@@ -453,6 +459,7 @@ bool Incoherent::handleFlushLineInv(MemEvent * event, bool in_mshr) {
 
 
 bool Incoherent::handlePutE(MemEvent * event, bool in_mshr) {
+    cache_array_->validateStream(event->stream);
     Addr addr = event->getBaseAddr();
     PrivateCacheLine * line = cache_array_->lookup(addr, true);
     State state = line ? line->getState() : I;
@@ -464,6 +471,11 @@ bool Incoherent::handlePutE(MemEvent * event, bool in_mshr) {
     switch (state) {
         case I:
             status = allocateLine(event, line, in_mshr);
+            if (status == MemEventStatus::OK && !line) {
+                declineVictim(event);
+                cleanUpAfterRequest(event, in_mshr);
+                return true;
+            }
             if (status == MemEventStatus::OK) {
                 line->setData(event->getPayload(), 0);
                 line->setState(E);
@@ -496,6 +508,7 @@ bool Incoherent::handlePutE(MemEvent * event, bool in_mshr) {
 
 
 bool Incoherent::handlePutM(MemEvent * event, bool in_mshr) {
+    cache_array_->validateStream(event->stream);
     Addr addr = event->getBaseAddr();
     PrivateCacheLine * line = cache_array_->lookup(addr, true);
     State state = line ? line->getState() : I;
@@ -507,6 +520,11 @@ bool Incoherent::handlePutM(MemEvent * event, bool in_mshr) {
     switch (state) {
         case I:
             status = allocateLine(event, line, in_mshr);
+            if (status == MemEventStatus::OK && !line) {
+                declineVictim(event);
+                cleanUpAfterRequest(event, in_mshr);
+                return true;
+            }
             if (status == MemEventStatus::OK) {
                 line->setData(event->getPayload(), 0);
                 line->setState(M);
@@ -611,6 +629,7 @@ bool Incoherent::handleFlushLineResp(MemEvent * event, bool in_mshr) {
         case I:
             break;
         case I_B:
+            DataStream::ledger().release(line->owner, false);
             line->setState(I);
             cache_array_->deallocate(line);
             break;
@@ -639,6 +658,15 @@ bool Incoherent::handleFlushLineResp(MemEvent * event, bool in_mshr) {
 bool Incoherent::handleNULLCMD(MemEvent* event, bool in_mshr) {
     Addr oldAddr = event->getAddr();
     Addr newAddr = event->getBaseAddr();
+    // Reservations or owners may have changed while the miss waited.
+    // Retry selection without first evicting the previously blocked line.
+    auto* pending = static_cast<MemEvent*>(mshr_->getFrontEvent(newAddr));
+    if (pending->stream.requester) {
+        retry_buffer_.push_back(pending);
+        if (mshr_->removeEvictPointer(oldAddr, newAddr)) retry(oldAddr);
+        delete event;
+        return true;
+    }
 
     PrivateCacheLine * line = cache_array_->lookup(oldAddr, false);
     printLine(event->getBaseAddr());
@@ -703,6 +731,12 @@ MemEventStatus Incoherent::processCacheMiss(MemEvent * event, PrivateCacheLine* 
 MemEventStatus Incoherent::allocateLine(MemEvent * event, PrivateCacheLine* &line, bool in_mshr) {
     evict_debuginfo_.prefill(event->getID(), Command::Evict, "", 0, I);
 
+    if (exclusive_ && !line) {
+        line = cache_array_->select(event->getBaseAddr(), event->stream, event->getCmd(),
+            [](PrivateCacheLine*) { return false; });
+        if (!line) return MemEventStatus::OK;
+    }
+    const auto owner = line ? line->owner : DataStream::StreamTag{};
     bool evicted = handleEviction(event->getBaseAddr(), line, evict_debuginfo_);
 
     if (mem_h_is_debug_event(event) || mem_h_is_debug_addr(line->getAddr())) {
@@ -714,6 +748,8 @@ MemEventStatus Incoherent::allocateLine(MemEvent * event, PrivateCacheLine* &lin
 
     if (evicted) {
         notifyListenerOfEvict(line->getAddr(), line_size_, event->getInstructionPointer());
+        if (owner.requester && event->stream.requester)
+            ++DataStream::ledger().displacements[{event->stream.stream,owner.stream}];
         cache_array_->replace(event->getBaseAddr(), line);
         if (mem_h_is_debug_event(event))
             printDebugAlloc(true, event->getBaseAddr(), "");

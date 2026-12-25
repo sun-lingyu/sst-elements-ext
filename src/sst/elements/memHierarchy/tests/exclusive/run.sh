@@ -18,3 +18,15 @@ if TEST_MIXED=2 timeout 45 "$SST_ROOT/bin/sst" "$here/probe.py" >"$out/invalid.l
 fi
 grep -q 'requester/window mismatch' "$out/invalid.log"
 echo "PASS mixed window rejection"
+for replacement in lru srrip brrip drrip; do
+    TEST_POLICY=1 TEST_REPLACEMENT="$replacement" timeout 45 "$SST_ROOT/bin/sst" "$here/probe.py" | tee "$out/$replacement.log"
+    grep -q 'PASS stream policies' "$out/$replacement.log"
+done
+if TEST_POLICY=2 timeout 45 "$SST_ROOT/bin/sst" "$here/probe.py" >"$out/unknown.log" 2>&1; then
+    echo "An unconfigured stream hit a resident line" >&2
+    exit 1
+fi
+grep -q 'Missing policy for stream 99' "$out/unknown.log"
+echo "PASS missing policy rejection on hit"
+TEST_POLICY=3 timeout 45 "$SST_ROOT/bin/sst" "$here/probe.py" | tee "$out/duel.log"
+grep -q 'PASS DRRIP leader' "$out/duel.log"

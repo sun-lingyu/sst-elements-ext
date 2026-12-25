@@ -266,6 +266,11 @@ StandardMem::Request* StandardInterface::recvUntimedData() {
 
 /* This could be a request or a response. */
 void StandardInterface::send(StandardMem::Request* req) {
+    // Maintenance flushes still need to reach the original cache owner.
+    auto* tag = dynamic_cast<DataStream::Metadata*>(req);
+    if (tag && tag->tag.requester && !tag->tag.stream &&
+        (dynamic_cast<StandardMem::Read*>(req) || dynamic_cast<StandardMem::Write*>(req)))
+        req->setNoncacheable();
     MemEventBase *me = static_cast<MemEventBase*>(req->convert(converter_));
     if (auto* meta = dynamic_cast<DataStream::Metadata*>(req); me && meta) me->stream = meta->tag;
     if ( me == nullptr ) {
