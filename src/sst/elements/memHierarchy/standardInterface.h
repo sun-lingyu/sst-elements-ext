@@ -72,7 +72,11 @@ class StandardInterface : public Interfaces::StandardMem, public ExclusiveCPU::A
 
 public:
     DataStream::Ledger& streams() override { return DataStream::ledger(); }
-    ExclusiveCPU::Domain& exclusiveDomain() override { return ExclusiveCPU::domain(); }
+    ExclusiveCPU::Domain* endpoint_ = nullptr;
+    void usePrivateEndpoint(ExclusiveCPU::Domain& d) override { endpoint_ = &d; }
+    ExclusiveCPU::Domain& exclusiveDomain() override {
+        return endpoint_ ? *endpoint_ : ExclusiveCPU::domain();
+    }
     friend class MemEventConverter;
     friend class UntimedMemEventConverter;
 

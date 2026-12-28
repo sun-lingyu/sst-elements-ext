@@ -143,8 +143,24 @@ fill modes are invalid as stream fields or write values.
 
 ## Accounting and tests
 
-Use one logical SLC and one SST worker per process. Cross-rank aggregation
-and live checkpoints of replacement or stream state are unsupported.
+Keep one logical SLC, both buses, the memory controller and
+`memHierarchy.privateDrain` on the same SST worker. They own all
+replacement, resident and peak counters. The CPU and NPU may be
+separate workers or ranks. Live checkpoints are unsupported.
+
+For private mixed-cache systems, connect each active device's
+`accounting` link to the matching `cpu` or `npu` port on privateDrain.
+The two devices use disjoint, fixed physical windows. The links carry
+upper-copy release notices and a final summary after all device
+requests have returned. Each endpoint owns one RequesterStats keyed
+by requester and stream. The memory worker combines the summaries
+with its local ledger and checks successful and refused ownership
+transfers. The drain component holds a primary reference until the
+summaries arrive and MSHRs, retries, writebacks, pending partial writes
+and cache queues are empty. This never forces dirty resident lines out.
+Controller completion for a Ramulator write means backend acceptance.
+The standalone backed probes retain synchronous access on one worker.
+
 Per-requester CSV files add only peak resident lines and denials due to
 quota, way mask and priority. The first failed constraint is counted once.
 `stream-occupancy.csv` measures simultaneous usage per global ID across

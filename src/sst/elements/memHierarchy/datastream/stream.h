@@ -242,9 +242,36 @@ struct Counters {
     }
 };
 
-class Ledger {
-    std::optional<WriteAllocateMode> mode;
+// Only endpoint counters travel on the end-of-run control link.
+class RequesterStats {
+protected:
     std::map<uint32_t, Counters> entries;
+public:
+    Counters& operator[](StreamTag tag) { return entries[tag.key()]; }
+    std::string encode(RequesterId requester) const {
+        std::ostringstream out;
+        for (const auto& item : entries) {
+            if (item.first >> 16 != requester) throw std::logic_error("Wrong endpoint");
+            const auto& s = item.second;
+            out << ' ' << uint16_t(item.first) << ' ' << s.requests << ' ' << s.bytes
+                << ' ' << s.bypass << ' ' << s.bypass_bytes << ' ' << s.completed << ' ' << s.drops;
+        }
+        return out.str();
+    }
+    void merge(RequesterId id, std::istream& in) {
+        DataStreamId stream;
+        std::set<DataStreamId> seen;
+        while (in >> std::ws && !in.eof()) {
+            if (!(in >> stream) || !seen.insert(stream).second) throw std::logic_error("Bad stream summary");
+            auto& s = (*this)[{id,stream}];
+            if (!(in >> s.requests >> s.bytes >> s.bypass >> s.bypass_bytes >> s.completed >> s.drops)
+                    || s.requests != s.completed) throw std::logic_error("Incomplete endpoint");
+        }
+    }
+};
+
+class Ledger : public RequesterStats {
+    std::optional<WriteAllocateMode> mode;
     std::map<DataStreamId, PartitionId> membership;
     struct Usage {
         uint64_t quota;
@@ -256,7 +283,6 @@ public:
     // reservation (including outstanding fills), then release exactly once.
     std::map<DataStreamId,uint64_t> occupied, peak;
     std::map<std::pair<DataStreamId,DataStreamId>,uint64_t> displacements;
-    Counters& operator[](StreamTag tag) { return entries[tag.key()]; }
     WriteAllocateMode writeMode() const {
         if (!mode) throw std::logic_error("Missing required SLC write_allocate_mode");
         return *mode;
@@ -342,7 +368,7 @@ public:
     }
 };
 
-// One simulation worker. The virtual accessor keeps plugins on the element's ledger.
+// Only the memory worker touches this ledger in a distributed graph.
 inline Ledger& ledger() { static Ledger value; return value; }
 struct Port {
     virtual Ledger& streams() = 0;

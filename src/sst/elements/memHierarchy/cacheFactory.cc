@@ -1,3 +1,4 @@
+#include "exclusive.h"
 // Copyright 2009-2026 NTESS. Under the terms
 // of Contract DE-NA0003525 with NTESS, the U.S.
 // Government retains certain rights in this software.
@@ -239,6 +240,12 @@ void Cache::createCoherenceManager(Params &params) {
 
     coherenceMgr_->setLinks(linkUp_, linkDown_);
     coherenceMgr_->setMSHR(mshr_);
+    if (params.find<std::string>("cache_type","") == "mixed") {
+        ExclusiveCPU::domain().idle = [this] {
+            return !mshr_->getSize() && retryBuffer_.empty() && eventBuffer_.empty() &&
+                   prefetchBuffer_.empty() && coherenceMgr_->checkIdle();
+        };
+    }
     coherenceMgr_->setCacheListener(listeners_, dropPrefetchLevel, maxOutstandingPrefetch);
     coherenceMgr_->setDebug(debug_addr_filter_);
     coherenceMgr_->setSliceAware(region_.interleaveSize, region_.interleaveStep);
@@ -889,3 +896,109 @@ void Cache::registerStatistics() {
     statMSHROccupancy               = registerStatistic<uint64_t>("MSHR_occupancy");
     statBankConflicts               = registerStatistic<uint64_t>("Bank_conflicts");
 }
+
+#include <sst/core/interfaces/stringEvent.h>
+#include "datastream/stream.h"
+
+namespace SST { namespace MemHierarchy {
+// The two links carry only ownership notices and final counters. This
+// component lives with the mixed cache, buses and memory controller.
+class PrivateDrain : public SST::Component {
+    std::string outdir;
+    uint64_t traceBegin, traceEnd;
+    SST::Link* poll;
+    std::set<uint16_t> waiting, enabled;
+    std::unordered_set<uint64_t> promoted, written;
+    uint64_t sharedDirty = 0, sharedSpills = 0, sharedPromoted = 0, sharedRereads = 0;
+    uint64_t cleanIssued=0, dirtyIssued=0, dirtyReceived=0;
+    std::string cpuJson;
+
+    void receive(SST::Event* e) {
+        std::unique_ptr<SST::Event> owned(e);
+        std::istringstream stream(dynamic_cast<SST::Interfaces::StringEvent&>(*e).getString());
+        uint16_t requester;
+        std::string kind;
+        if (!(stream >> requester >> kind) || !waiting.count(requester))
+            throw std::logic_error("Invalid private domain message");
+        auto& d = ExclusiveCPU::domain();
+        if (kind == "release") {
+            uint64_t addr;
+            if (requester != 1 || !(stream >> addr)) throw std::logic_error("Bad release");
+            d.upper.erase(addr);
+            d.check(addr);
+            return;
+        }
+        if (kind != "done") throw std::logic_error("Missing completion");
+        if (requester == 1 && !(stream >> cleanIssued >> dirtyIssued >> dirtyReceived >> cpuJson))
+            throw std::logic_error("Incomplete CPU totals");
+        DataStream::ledger().merge(requester, stream);
+        waiting.erase(requester);
+        if (waiting.empty()) check(nullptr);
+    }
+    void check(SST::Event* e) {
+        delete e;
+        auto& d = ExclusiveCPU::domain();
+        if (d.background || !d.writebacks.empty() || !d.admissions.empty() || !d.idle()) {
+            poll->send(1,new SST::Event);
+            return;
+        }
+        if (cleanIssued != d.clean + d.refusedClean || dirtyIssued != d.dirty + d.refusedDirty ||
+            dirtyReceived != d.dirtyPromotions) throw std::logic_error("Unbalanced exclusive transfers");
+        primaryComponentOKToEndSim();
+    }
+public:
+    SST_ELI_REGISTER_COMPONENT(PrivateDrain,"memHierarchy","privateDrain",SST_ELI_ELEMENT_VERSION(1,0,0),
+        "Drain one private mixed SLC system",COMPONENT_CATEGORY_MEMORY)
+    SST_ELI_DOCUMENT_PARAMS({"outdir","Statistics directory","."},
+        {"trace_begin","First address for ownership diagnostics","0"},
+        {"trace_end","Exclusive upper bound for diagnostics","0"})
+    SST_ELI_DOCUMENT_PORTS({"cpu","CPU accounting",{}},{"npu","NPU accounting",{}})
+    PrivateDrain(ComponentId_t id, Params& params) : SST::Component(id) {
+        outdir = params.find<std::string>("outdir",".");
+        traceBegin = params.find<uint64_t>("trace_begin",0);
+        traceEnd = params.find<uint64_t>("trace_end",0);
+        for (auto name : {"cpu","npu"}) if (isPortConnected(name)) {
+            configureLink(name,new SST::Event::Handler<PrivateDrain,&PrivateDrain::receive>(this));
+            enabled.insert(name[0]=='c'?1:2);
+        }
+        if (enabled.empty()) throw std::invalid_argument("No endpoint connected");
+        waiting = enabled;
+        poll = configureSelfLink("drain","1ns",new SST::Event::Handler<PrivateDrain,&PrivateDrain::check>(this));
+        registerAsPrimaryComponent();
+        primaryComponentDoNotEndSim();
+        auto& d = ExclusiveCPU::domain();
+        d.isolated = true;
+        d.observe = [this](uint64_t addr, ExclusiveCPU::Action kind) {
+            if (addr < traceBegin || addr >= traceEnd) return;
+            using A = ExclusiveCPU::Action;
+            if (kind == A::DirtyPromotion) { ++sharedDirty; promoted.insert(addr); }
+            if (kind == A::Writeback) {
+                ++sharedSpills;
+                if (promoted.count(addr)) { ++sharedPromoted; written.insert(addr); }
+            }
+            if (kind == A::Miss && written.count(addr)) ++sharedRereads;
+        };
+    }
+    void setup() override {
+        if (!ExclusiveCPU::domain().idle) throw std::runtime_error("Missing mixed cache");
+        std::ofstream(outdir + "/memory.place") << getRank().rank << ' ' << getRank().thread << '\n';
+    }
+    void finish() override {
+        if (!waiting.empty()) throw std::runtime_error("Unfinished endpoints");
+        for (auto id : enabled)
+            DataStream::ledger().save(id, outdir+(id==1?"/cpu-streams.csv":"/npu-streams.csv"));
+        if (!enabled.count(1)) return;
+        const auto& d = ExclusiveCPU::domain();
+        std::ofstream f(outdir+"/slc.json");
+        f.exceptions(std::ios::failbit | std::ios::badbit);
+        f << cpuJson << ",\"hits\":" << d.promotions << ",\"misses\":" << d.misses
+          << ",\"promotions\":" << d.promotions << ",\"dirty_promotions\":" << d.dirtyPromotions
+          << ",\"read_bypasses\":" << d.misses << ",\"clean_admissions\":" << d.clean
+          << ",\"dirty_admissions\":" << d.dirty << ",\"evictions\":" << d.victims
+          << ",\"dirty_writebacks\":" << d.spills << ",\"invariant_checks\":" << d.checks
+          << ",\"shared_dirty_promotions\":" << sharedDirty << ",\"shared_dirty_writebacks\":" << sharedSpills
+          << ",\"shared_promoted_writebacks\":" << sharedPromoted << ",\"shared_ram_rereads\":" << sharedRereads
+          << ",\"writeback_retries\":" << d.races << "}\n";
+    }
+};
+}}

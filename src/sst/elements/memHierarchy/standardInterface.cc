@@ -369,7 +369,7 @@ void StandardInterface::receive(SST::Event* ev) {
         StandardMem::Request* origReq = reqit->second.first;
         // The resend keeps the same event ID and original StandardMem request.
         if (cmd == Command::NACK) {
-            if (origReq->getFlag(ExclusiveCPU::Cpu)) ++ExclusiveCPU::domain().nacks;
+            if (origReq->getFlag(ExclusiveCPU::Cpu)) ++exclusiveDomain().nacks;
             handleNACK(me);
             delete me;
             return;
@@ -555,11 +555,11 @@ SST::Event* StandardInterface::MemEventConverter::convert(StandardMem::Write* re
             bool dirty = req->getFlag(ExclusiveCPU::Dirty);
             write->setCmd(dirty ? Command::PutM : Command::PutE);
             write->setDirty(dirty);
-            if (!ExclusiveCPU::domain().admissions.emplace(base_addr, &write->getPayload()).second)
+            if (!iface->endpoint_ && !ExclusiveCPU::domain().admissions.emplace(base_addr, &write->getPayload()).second)
                 throw std::runtime_error("Victims must be serialized by line");
         } else {
-            auto& d = ExclusiveCPU::domain();
-            if (d.resident(req->pAddr & ~uint64_t(63)))
+            auto& d = iface->exclusiveDomain();
+            if (!iface->endpoint_ && d.resident(req->pAddr & ~uint64_t(63)))
                 throw std::runtime_error("Bypass aliases a resident victim. Flush before changing cacheability.");
             noncacheable = true;
             ++d.bypass;

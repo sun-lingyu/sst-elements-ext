@@ -618,6 +618,7 @@ void CoherenceController::declineVictim(MemEvent* event) {
             throw std::logic_error("Dirty victim writeback already in progress");
         ++d.refusedDirty;
         ++d.spills;
+        if (put->stream.requester) d.issueBackground();
         ++DataStream::ledger()[put->stream].writebacks;
         d.observe(addr,ExclusiveCPU::Action::Writeback);
         forwardByAddress(put, timestamp_ + access_latency_);

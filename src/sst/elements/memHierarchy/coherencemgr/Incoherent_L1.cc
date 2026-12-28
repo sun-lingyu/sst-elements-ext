@@ -239,6 +239,7 @@ void IncoherentL1::drainPartial(L1CacheLine* line, bool flushing) {
         span.assign(data+start, data+i);
         auto* write = new MemEvent(cachename_,base+start,base+start,Command::Write,span);
         write->stream = line->owner;
+        ExclusiveCPU::domain().issueBackground();
         write->setRqstr(cachename_);
         forwardByAddress(write,when);
     }
@@ -287,6 +288,13 @@ bool IncoherentL1::handlePutE(MemEvent* event, bool in_mshr) {
     cache_array_->validateStream(event->stream);
     const Addr addr = event->getBaseAddr();
     auto& d = ExclusiveCPU::domain();
+    // Event payload belongs to this worker after link delivery. MSHR
+    // retries retain the same transfer until admission or rejection.
+    if (d.isolated) {
+        auto entry = d.admissions.emplace(addr, &event->getPayload());
+        if (!entry.second && entry.first->second != &event->getPayload())
+            throw std::logic_error("Concurrent victim admissions");
+    }
     if (!victimRequest(event) || event->getPayload().size() != line_size_ ||
         !d.admissions.count(addr) || d.resident(addr))
         throw std::runtime_error("Invalid mixed victim admission");
@@ -846,6 +854,7 @@ bool IncoherentL1::handleWriteResp(MemEvent* event, bool in_mshr) {
         // A functional store may have edited the pending span after issue.
         if (functional_cpu_ && !split_)
             ExclusiveCPU::domain().backing(event->getAddr(), span->second.data(), span->second.size(), true);
+        ExclusiveCPU::domain().finishBackground();
         pending.spans.erase(span);
         if (pending.spans.empty()) {
             if (pending.flushing) {
@@ -1374,6 +1383,7 @@ void IncoherentL1::forwardFlush(MemEvent * event, L1CacheLine * line, bool evict
 void IncoherentL1::sendWriteback(Command cmd, L1CacheLine* line, bool dirty) {
     MemEvent* writeback = new MemEvent(cachename_, line->getAddr(), line->getAddr(), cmd, getCurrentSimTimeNano());
     writeback->stream = line->owner;
+    if (cmd == Command::PutM && writeback->stream.requester) ExclusiveCPU::domain().issueBackground();
     if (dirty && line->owner.requester) ++DataStream::ledger()[line->owner].writebacks;
     writeback->setSize(line_size_);
 

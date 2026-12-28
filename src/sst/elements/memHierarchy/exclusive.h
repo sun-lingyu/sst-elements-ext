@@ -19,6 +19,15 @@ enum class Action { Miss, DirtyPromotion, Writeback };
 // One CPU cache domain per SST process. These callbacks are for synchronous
 // CPU functional access only. Timed data travels in real SST events.
 struct Domain {
+    // Memory-side state. Never accessed from a remote endpoint.
+    bool isolated = false;
+    uint64_t background = 0;
+    std::function<bool()> idle;
+    void issueBackground() { if (isolated) ++background; }
+    void finishBackground() {
+        if (isolated && !background) throw std::logic_error("Unmatched background response");
+        if (isolated) --background;
+    }
     std::function<void(Address, uint8_t *, size_t, bool)> backing;
     std::function<Bytes *(Address)> resident;
     // Optional endpoint overlay for partially valid data and pending writes.
@@ -63,6 +72,7 @@ struct Domain {
     }
 };
 struct Access {
+    virtual void usePrivateEndpoint(Domain&) = 0;
     virtual Domain &exclusiveDomain() = 0;
     virtual ~Access() = default;
 };

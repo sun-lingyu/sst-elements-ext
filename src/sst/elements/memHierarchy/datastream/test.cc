@@ -108,4 +108,18 @@ int main() {
                                "write=fetch_on_write", "write_allocate_mode=write_validate", "victim=never", "write_fetch=never", "read=dirty_only",
                                "write=all write=never", "write=unknown"})
         reject(defaults+" "+option);
+    RequesterStats stats;
+    StreamTag npu{2,4};
+    stats[npu].issue(32,false);
+    ++stats[npu].completed;
+    Ledger memory;
+    ++memory[npu].hits;
+    std::istringstream report(stats.encode(2));
+    memory.merge(2,report);
+    assert(memory[npu].hits==1 && memory[npu].requests==1 && memory[npu].bytes==32);
+    try {
+        std::istringstream bad("4 1 32 0 0 0 0");
+        memory.merge(2,bad);
+        assert(false);
+    } catch (const std::logic_error&) {}
 }
